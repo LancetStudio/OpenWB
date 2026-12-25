@@ -516,7 +516,7 @@ final class AppState: ObservableObject {
     func presentOpenProjectPanel() {
         guard canWork else { return }
         let panel = NSOpenPanel()
-        panel.title = "打开 Open WB 项目 (.openwb / .magicwb)"
+        panel.title = "打开 OpenWB 项目 (.openwb / .magicwb)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -996,8 +996,8 @@ final class AppState: ObservableObject {
             targetURL = existing
         } else {
             let panel = NSSavePanel()
-            panel.title = mustSaveAsNewProject ? "另存为新 Open WB 项目" : "保存 Open WB 项目"
-            let base = frames.count == 1 ? WBFileLoader.stem(frames[0].name) : "Open WB 项目"
+            panel.title = mustSaveAsNewProject ? "另存为新 OpenWB 项目" : "保存 OpenWB 项目"
+            let base = frames.count == 1 ? WBFileLoader.stem(frames[0].name) : "OpenWB 项目"
             panel.nameFieldStringValue = "\(base).openwb"
             if let projType = UTType(filenameExtension: "openwb") {
                 panel.allowedContentTypes = [projType]

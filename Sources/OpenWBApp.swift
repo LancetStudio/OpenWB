@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let proceed = MainActor.assumeIsolated { () -> Bool in
             guard let state = sharedState, state.hasDirtyFrames else { return true }
-            return state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 Open WB")
+            return state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 OpenWB")
         }
         return proceed ? .terminateNow : .terminateCancel
     }
@@ -49,7 +49,7 @@ struct OpenWBApp: App {
     @StateObject private var state = AppState()
 
     var body: some Scene {
-        Window("Open WB", id: "main") {
+        Window("OpenWB", id: "main") {
             Group {
                 #if OPENWB_APPSTORE
                 StoreWorkspace(state: state, store: state.store)

@@ -8,38 +8,38 @@
       "internalID": "A4F1C310-77B2-4158-A12C-2F3C4E8A0001",
       "localizations": [
         {
-          "description": "免费试用 Open WB 全部功能 3 天，不自动扣费。",
+          "description": "免费试用 OpenWB 全部功能 3 天，不自动扣费。",
           "displayName": "3 天试用",
           "locale": "zh_CN"
         },
         {
-          "description": "Try all Open WB features free for 3 days.",
+          "description": "Try all OpenWB features free for 3 days.",
           "displayName": "3-day Trial",
           "locale": "en_US"
         }
       ],
       "productID": "com.siweili.product0003.trial3days",
-      "referenceName": "Open WB 3-day Trial",
+      "referenceName": "OpenWB 3-day Trial",
       "type": "NonConsumable"
     },
     {
-      "displayPrice": "68.00",
+      "displayPrice": "38.00",
       "familyShareable": false,
       "internalID": "B82D5C21-6FE7-42DD-BC51-FFA0AC220002",
       "localizations": [
         {
-          "description": "一次购买，永久解锁 Open WB 全部功能。",
+          "description": "一次购买，永久解锁 OpenWB 全部功能。",
           "displayName": "永久解锁",
           "locale": "zh_CN"
         },
         {
-          "description": "One-time purchase to unlock all Open WB features.",
+          "description": "One-time purchase to unlock all OpenWB features.",
           "displayName": "Lifetime Unlock",
           "locale": "en_US"
         }
       ],
       "productID": "com.siweili.product0003.lifetime",
-      "referenceName": "Open WB Lifetime",
+      "referenceName": "OpenWB Lifetime",
       "type": "NonConsumable"
     }
   ],

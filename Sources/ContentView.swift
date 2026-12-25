@@ -11,7 +11,7 @@ struct ContentView: View {
         Group {
             if state.frames.isEmpty {
                 WelcomeView(state: state)
-                    .navigationTitle("Open WB")
+                    .navigationTitle("OpenWB")
                     .navigationSubtitle("")
             } else {
                 HSplitView {
@@ -26,7 +26,7 @@ struct ContentView: View {
                             .frame(minWidth: 304, idealWidth: 326, maxWidth: 370)
                     }
                 }
-                .navigationTitle(state.activeFrame?.name ?? "Open WB")
+                .navigationTitle(state.activeFrame?.name ?? "OpenWB")
                 .navigationSubtitle(subtitleText)
                 .toolbar(id: "OpenWBWorkspace") {
                     ToolbarItem(id: "sidebar", placement: .navigation) {
@@ -861,20 +861,20 @@ struct ExportSheet: View {
         switch state.exportOptions.format {
         case .png:
             return state.exportOptions.isMerge
-                ? "导出带显示效果与勾选标注的 PNG 合并图，并附带 Open WB 派生标记。原文件保持不变。"
-                : "按当前全局色阶与反相效果导出 PNG，并附带 Open WB 派生标记。原文件保持不变。"
+                ? "导出带显示效果与勾选标注的 PNG 合并图，并附带 OpenWB 派生标记。原文件保持不变。"
+                : "按当前全局色阶与反相效果导出 PNG，并附带 OpenWB 派生标记。原文件保持不变。"
         case .tiff8:
-            return "按当前全局显示范围导出 8 位灰度 TIFF，并附带 Open WB 派生标记。原文件保持不变。"
+            return "按当前全局显示范围导出 8 位灰度 TIFF，并附带 OpenWB 派生标记。原文件保持不变。"
         case .tiff16:
-            return "按当前全局显示范围导出 16 位灰度 TIFF，并附带 Open WB 派生标记。原文件保持不变。"
+            return "按当前全局显示范围导出 16 位灰度 TIFF，并附带 OpenWB 派生标记。原文件保持不变。"
         case .rawTIFF16:
             return allUnmodifiedSensor
                 ? "导出未经显示曲线缩放的原始 16 位灰度 TIFF，不含标注与仪器元数据。"
                 : "导出当前 16 位灰度 TIFF（来源于派生副本或非仪器原图，不含未修改原始传感器保证）。"
         case .derivedSCN:
             return state.exportOptions.bakeDisplayIntoSCN
-                ? "生成带 Open WB 派生标记的单通道 16 位 SCN，并将当前全局明暗与反相曲线写入像素。"
-                : "生成带 Open WB 派生标记的单通道 16 位 SCN，保留当前通道灰度（8 位图按比例扩展），不叠加标注。"
+                ? "生成带 OpenWB 派生标记的单通道 16 位 SCN，并将当前全局明暗与反相曲线写入像素。"
+                : "生成带 OpenWB 派生标记的单通道 16 位 SCN，保留当前通道灰度（8 位图按比例扩展），不叠加标注。"
         case .derivedFCZ:
             return "保留原始传感器 PNG 与采集记录 run.xml 逐字节不变，仅更新分析显示参数与预览图生成 FCZ 显示副本。"
         }

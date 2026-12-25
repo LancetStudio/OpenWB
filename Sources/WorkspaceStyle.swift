@@ -45,7 +45,7 @@ struct BrandHeader: View {
                 .frame(width: 76, height: 76)
                 .padding(.bottom, 6)
                 .accessibilityHidden(true)
-            Text("Open WB")
+            Text("OpenWB")
                 .font(.title.bold())
             Text(subtitle)
                 .foregroundStyle(.secondary)

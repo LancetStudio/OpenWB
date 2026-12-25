@@ -1,16 +1,16 @@
-# Open WB
+# OpenWB
 
-Native macOS viewer and annotator for Western blot exposure images. Open WB runs completely offline on Apple silicon and Intel Macs with macOS 14 or later.
+Native macOS viewer and annotator for Western blot exposure images. OpenWB runs completely offline on Apple silicon and Intel Macs with macOS 14 or later.
 
-Open WB 用于在 Mac 上离线查看与整理 Western Blot 原始曝光图，支持 **FCZ、SCN、MSCN、1SC、CLX、8/16 位 TIFF、PNG、JPEG、BMP、WebP 与 ZIP 压缩包**。软件仅提供**全局无损显示调整**（直方图、黑场/白场、全局中间调曲线、反相与原图对比），**不包含局部加深或减淡笔刷**，原始曝光像素始终保持不变。
+OpenWB 用于在 Mac 上离线查看与整理 Western Blot 原始曝光图，支持 **FCZ、SCN、MSCN、1SC、CLX、8/16 位 TIFF、PNG、JPEG、BMP、WebP 与 ZIP 压缩包**。软件仅提供**全局无损显示调整**（直方图、黑场/白场、全局中间调曲线、反相与原图对比），**不包含局部加深或减淡笔刷**，原始曝光像素始终保持不变。
 
 ## 下载与安装
 
-[下载 Open WB 2.0.0（通用 DMG）](https://github.com/LancetStudio/OpenWB/releases/download/v2.0.0/Open-WB-2.0.0-macOS-universal-unsigned.dmg) · [SHA-256 校验值](https://github.com/LancetStudio/OpenWB/releases/download/v2.0.0/SHA256SUMS.txt)
+[下载 OpenWB 2.0.0（通用 DMG）](https://github.com/LancetStudio/OpenWB/releases/download/v2.0.0/OpenWB-2.0.0-macOS-universal-unsigned.dmg) · [SHA-256 校验值](https://github.com/LancetStudio/OpenWB/releases/download/v2.0.0/SHA256SUMS.txt)
 
-**GitHub 版**免费开放全部功能，无试用期、无内购。打开 DMG 后将 `Open WB` 拖入“应用程序”。此版本仅作本地签名，未使用 Apple 开发者证书，也未经公证，macOS 可能会在首次打开时提示安全限制。请核对下载来源与 SHA-256 校验值，并参阅 [Apple 的安全提示](https://support.apple.com/zh-cn/102445)。
+**GitHub 版**免费开放全部功能，无试用期、无内购。打开 DMG 后将 `OpenWB` 拖入“应用程序”。此版本仅作本地签名，未使用 Apple 开发者证书，也未经公证，macOS 可能会在首次打开时提示安全限制。请核对下载来源与 SHA-256 校验值，并参阅 [Apple 的安全提示](https://support.apple.com/zh-cn/102445)。
 
-**Mac App Store 版**通过 Apple 正式签名与 StoreKit 验证购买。确认领取试用后可使用全部功能 72 小时，到期不自动扣费；中国大陆定价为一次性买断 ¥68（其他地区以当地商店显示为准），无需订阅，已购用户可随时恢复购买。两种版本均在本机离线处理图像。
+**Mac App Store 版**通过 Apple 正式签名与 StoreKit 验证购买。确认领取试用后可使用全部功能 72 小时，到期不自动扣费；中国大陆定价为一次性买断 ¥38（其他地区以当地商店显示为准），无需订阅，已购用户可随时恢复购买。两种版本均在本机离线处理图像。
 
 The GitHub build is free, MIT-licensed, and compiled with no StoreKit dependency, Developer ID certificate, or notarization. The separate Mac App Store build (`com.siweili.product0003`) uses a 72-hour free trial and a one-time lifetime purchase with no subscription.
 
@@ -27,7 +27,7 @@ The GitHub build is free, MIT-licensed, and compiled with no StoreKit dependency
 
 ## 隐私与安全
 
-Open WB 完全在本机读取和处理你选择的图像与项目文件，不申请网络权限，不含广告或第三方统计，不会上传任何实验图像、文件名或标注记录。
+OpenWB 完全在本机读取和处理你选择的图像与项目文件，不申请网络权限，不含广告或第三方统计，不会上传任何实验图像、文件名或标注记录。
 
 Mac App Store 版仅通过 Apple StoreKit 处理试用、购买与恢复购买，授权状态本地保存，开发者不收集付款或个人数据。详见 [Apple 隐私政策](https://www.apple.com/legal/privacy/)。
 

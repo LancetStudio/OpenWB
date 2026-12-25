@@ -856,7 +856,7 @@ enum WBProjectCodec {
         }
 
         let root: [String: Any] = [
-            "app": "Open WB",
+            "app": "OpenWB",
             "version": 2,
             "sources": sourcesArray,
             "frames": framesArray,
@@ -871,7 +871,7 @@ enum WBProjectCodec {
     static func unpack(bytes: Data, remainingDecodedBytes: Int) throws -> WBImportResult {
         guard let root = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               let appName = root["app"] as? String,
-              appName == "Open WB" || appName == "Magic WB",
+              appName == "OpenWB" || appName == "Open WB" || appName == "Magic WB",
               let version = root["version"] as? Int, [1, 2, 3].contains(version),
               let rawFrames = root["frames"] as? [[String: Any]],
               !rawFrames.isEmpty, rawFrames.count <= WBFileLoader.maxWorkspaceFrames

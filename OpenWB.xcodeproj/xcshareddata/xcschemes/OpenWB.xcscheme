@@ -15,7 +15,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "000000000000000000000002"
-               BuildableName = "Open WB.app"
+               BuildableName = "OpenWB.app"
                BlueprintName = "OpenWB"
                ReferencedContainer = "container:OpenWB.xcodeproj">
             </BuildableReference>
