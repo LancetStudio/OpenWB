@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let proceed = MainActor.assumeIsolated { () -> Bool in
             guard let state = sharedState, state.hasDirtyFrames else { return true }
-            return state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 Magic WB")
+            return state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 Open WB")
         }
         return proceed ? .terminateNow : .terminateCancel
     }
@@ -44,14 +44,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct MagicWBApp: App {
+struct OpenWBApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var state = AppState()
 
     var body: some Scene {
-        Window("Magic WB", id: "main") {
+        Window("Open WB", id: "main") {
             Group {
-                #if MAGICWB_APPSTORE
+                #if OPENWB_APPSTORE
                 StoreWorkspace(state: state, store: state.store)
                 #else
                 ContentView(state: state)
@@ -226,10 +226,10 @@ struct MagicWBApp: App {
         }
 
         Settings {
-            #if MAGICWB_APPSTORE
-            MagicWBSettingsView(state: state, store: state.store)
+            #if OPENWB_APPSTORE
+            OpenWBSettingsView(state: state, store: state.store)
             #else
-            MagicWBSettingsView(state: state)
+            OpenWBSettingsView(state: state)
             #endif
         }
     }

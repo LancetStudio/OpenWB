@@ -122,27 +122,34 @@ enum FCZCodec {
         let definitions = imageBlocks(in: analysisXML)
         let acquired = imageBlocks(in: runXML)
 
+        func isProvenanceFolder(_ path: String) -> Bool {
+            let lower = path.lowercased()
+            return lower.hasPrefix("open wb/") || lower.hasPrefix("magic wb/")
+        }
+
         let pngEntries = entries.filter {
             $0.name.lowercased().hasSuffix(".png") &&
             !isPreview($0.name) &&
-            !$0.path.lowercased().hasPrefix("magic wb/")
+            !isProvenanceFolder($0.path)
         }
 
-        // Parse historical Magic WB provenance files in chronological generation order:
+        // Parse historical Open WB / legacy Magic WB provenance files in chronological generation order:
         // derived.json (gen 1) < derived (2).json (gen 2) < derived (10).json (gen 10)
-        func historyGeneration(_ path: String) -> Int {
+        func historyGeneration(_ path: String) -> (Int, Int) {
             let lower = normalized(path)
-            if lower == "magic wb/derived.json" { return 1 }
-            if let numStr = ExposureCodec.firstRegexCapture(in: lower, pattern: #"^magic wb/derived \((\d+)\)\.json$"#),
+            let era = lower.hasPrefix("open wb/") ? 2 : 1
+            if lower == "open wb/derived.json" || lower == "magic wb/derived.json" { return (era, 1) }
+            if let numStr = ExposureCodec.firstRegexCapture(in: lower, pattern: #"^(?:open|magic) wb/derived \((\d+)\)\.json$"#),
                let n = Int(numStr) {
-                return n
+                return (era, n)
             }
-            return Int.max
+            return (era, Int.max)
         }
         let historyEntries = entries.filter {
             let lower = normalized($0.path)
-            return lower == "magic wb/derived.json" ||
-                lower.range(of: #"^magic wb/derived \(\d+\)\.json$"#, options: .regularExpression) != nil
+            return lower == "open wb/derived.json" ||
+                lower == "magic wb/derived.json" ||
+                lower.range(of: #"^(?:open|magic) wb/derived \(\d+\)\.json$"#, options: .regularExpression) != nil
         }.sorted { historyGeneration($0.path) < historyGeneration($1.path) }
 
         var aliases: [String: String] = [:]
@@ -161,7 +168,7 @@ enum FCZCodec {
             guard hist.bytes.count <= 1024 * 1024,
                   let obj = try? JSONSerialization.jsonObject(with: hist.bytes) as? [String: Any],
                   (obj["status"] as? String) == "DERIVED",
-                  let sw = obj["software"] as? String, sw.hasPrefix("Magic WB"),
+                  let sw = obj["software"] as? String, (sw.hasPrefix("Open WB") || sw.hasPrefix("Magic WB")),
                   let rawLayers = obj["layers"] as? [[String: Any]],
                   let rawChannels = obj["channels"] as? [[String: Any]]
             else {
@@ -182,9 +189,9 @@ enum FCZCodec {
                    let originalPath = item["originalPath"] as? String {
                     let apKey = normalized(analysisPath)
                     let opKey = normalized(originalPath)
-                    guard apKey.range(of: #"^magic wb/mwb-[\w-]+\.png$"#, options: .regularExpression) != nil,
+                    guard apKey.range(of: #"^(?:open wb/owb|magic wb/mwb)-[\w-]+\.png$"#, options: .regularExpression) != nil,
                           lookup[apKey] != nil,
-                          !opKey.hasPrefix("magic wb/"),
+                          !isProvenanceFolder(opKey),
                           lookup[opKey] != nil
                     else {
                         throw WBError.invalidData("FCZ 派生映射校验失败。")
@@ -276,7 +283,7 @@ enum FCZCodec {
             for layer in rec.layers {
                 guard layer.index >= 0, layer.index < pages.count,
                       let entry = lookup[normalized(layer.path)],
-                      normalized(entry.path).range(of: #"^magic wb/mwb-[\w-]+\.png$"#, options: .regularExpression) != nil
+                      normalized(entry.path).range(of: #"^(?:open wb/owb|magic wb/mwb)-[\w-]+\.png$"#, options: .regularExpression) != nil
                 else {
                     throw WBError.invalidData("FCZ 派生层路径校验失败。")
                 }
@@ -386,6 +393,7 @@ enum FCZCodec {
               originals[0].bits == frame.bits,
               originals[0].pixels == frame.rawPixels,
               let originalPath = originals[0].originalArchivePath,
+              !originalPath.lowercased().hasPrefix("open wb/"),
               !originalPath.lowercased().hasPrefix("magic wb/")
         else {
             throw WBError.unsupported("FCZ 结构不符合单通道派生条件，请改用 PNG 或 TIFF 导出。")
@@ -423,12 +431,12 @@ enum FCZCodec {
 
         let lut = WBDisplayEngine.grayMap(for: frame)
         let screen = WBDisplayEngine.screenMap(for: frame, grayMap: lut)
-        let layerName = "MWB-\(UUID().uuidString.lowercased()).png"
+        let layerName = "OWB-\(UUID().uuidString.lowercased()).png"
         let layerBytes = try RasterCodec.writePNG(width: frame.width, height: frame.height, pixels: frame.rawPixels, bits: frame.bits)
         var additions: [ZipAddition] = [ZipAddition(name: layerName, bytes: layerBytes)]
 
         let viewCal = frame.currentViewCalibration()
-        var analysisPath = "Magic WB/\(layerName)"
+        var analysisPath = "Open WB/\(layerName)"
         var xmlLo = viewCal.lo
         var xmlHi = viewCal.hi
         var xmlGamma = viewCal.gamma
@@ -438,12 +446,12 @@ enum FCZCodec {
         // write a dedicated labelled 16-bit display view while keeping raw sensor PNG untouched.
         if frame.midtone != 0 || frame.bits != 16 {
             let baked = frame.rawPixels.map { lut[Int($0)] }
-            let viewName = "MWB-view-\(UUID().uuidString.lowercased()).png"
+            let viewName = "OWB-view-\(UUID().uuidString.lowercased()).png"
             additions.append(ZipAddition(
                 name: viewName,
                 bytes: try RasterCodec.writePNG(width: frame.width, height: frame.height, pixels: baked, bits: 16)
             ))
-            analysisPath = "Magic WB/\(viewName)"
+            analysisPath = "Open WB/\(viewName)"
             xmlLo = 0
             xmlHi = 65_535
             xmlGamma = 1.0
@@ -472,7 +480,7 @@ enum FCZCodec {
         var presentation: [String: Data] = [indexEntry.path: Data(updatedAnalysis.utf8)]
         if let infoEntry {
             let meta = try decodeXML(infoEntry)
-            let tag = "Magic WB DERIVED - "
+            let tag = "Open WB DERIVED - "
             if let regex = try? NSRegularExpression(pattern: #"(<(?:name|title)>)([^<]*)"#, options: .caseInsensitive) {
                 let ns = meta as NSString
                 if let match = regex.firstMatch(in: meta, range: NSRange(location: 0, length: ns.length)) {
@@ -513,7 +521,7 @@ enum FCZCodec {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let provenance: [String: Any] = [
-            "software": "Magic WB 2.0",
+            "software": "Open WB 2.0",
             "status": "DERIVED",
             "createdAt": iso.string(from: Date()),
             "sourceName": container.name,
@@ -533,7 +541,7 @@ enum FCZCodec {
             ]],
             "layers": [[
                 "index": 0,
-                "path": "Magic WB/\(layerName)",
+                "path": "Open WB/\(layerName)",
                 "originalPath": originalPath,
                 "analysisPath": analysisPath,
                 "view": [

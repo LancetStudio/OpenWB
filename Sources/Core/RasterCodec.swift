@@ -438,7 +438,7 @@ enum RasterCodec {
                 return String(decoding: raw, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\0 \r\n\t"))
             }
             let imageDesc = readASCIIField(270) ?? ""
-            let isDerivedTIFF = imageDesc.contains("Magic WB DERIVED")
+            let isDerivedTIFF = imageDesc.contains("Open WB DERIVED") || imageDesc.contains("Magic WB DERIVED")
 
             let oriented = applyOrientation(width: w, height: h, pixels: pixels, orientation: orientation)
             pages.append(DecodedRasterPage(
@@ -461,8 +461,8 @@ enum RasterCodec {
             throw WBError.invalidData("导出 TIFF 时像素数据或位深无效。")
         }
         let byteCount = count * (bits / 8)
-        let descBytes = Data("Magic WB DERIVED\0".utf8)
-        let swBytes = Data("Magic WB\0".utf8)
+        let descBytes = Data("Open WB DERIVED\0".utf8)
+        let swBytes = Data("Open WB\0".utf8)
 
         // Tag order MUST be strictly ascending per TIFF 6.0 spec.
         let tagCount = markDerived ? 12 : 10
@@ -592,14 +592,17 @@ enum RasterCodec {
                 break
             } else if tag == "tEXt" && len < 64 {
                 let note = String(decoding: src.subdata(in: start..<end), as: UTF8.self)
-                if note == "Description\0Magic WB DERIVED" {
+                if note == "Description\0Open WB DERIVED" || note == "Description\0Magic WB DERIVED" {
                     derived = true
                 }
-                if note == "Description\0Magic WB SIMULATION" {
+                if note == "Description\0Open WB SIMULATION" || note == "Description\0Magic WB SIMULATION" {
                     throw WBError.invalidData("这是旧版绘图预览，无法作为曝光图导入。")
                 }
-                if note.hasPrefix("Magic WB Window\0") {
-                    let parts = note.dropFirst("Magic WB Window\0".count).split(separator: " ")
+                let windowPrefix: String? = note.hasPrefix("Open WB Window\0")
+                    ? "Open WB Window\0"
+                    : (note.hasPrefix("Magic WB Window\0") ? "Magic WB Window\0" : nil)
+                if let windowPrefix {
+                    let parts = note.dropFirst(windowPrefix.count).split(separator: " ")
                     if parts.count == 2,
                        let lo = Int(parts[0]),
                        let hi = Int(parts[1]),
@@ -774,11 +777,11 @@ enum RasterCodec {
             ("IHDR", ihdr),
         ]
         if markDerived {
-            chunks.append(("tEXt", Data("Software\0Magic WB".utf8)))
-            chunks.append(("tEXt", Data("Description\0Magic WB DERIVED".utf8)))
+            chunks.append(("tEXt", Data("Software\0Open WB".utf8)))
+            chunks.append(("tEXt", Data("Description\0Open WB DERIVED".utf8)))
         }
         if let windowRange {
-            chunks.append(("tEXt", Data("Magic WB Window\0\(windowRange.lo) \(windowRange.hi)".utf8)))
+            chunks.append(("tEXt", Data("Open WB Window\0\(windowRange.lo) \(windowRange.hi)".utf8)))
         }
         chunks.append(("IDAT", compressed))
         chunks.append(("IEND", Data()))
@@ -806,7 +809,7 @@ enum RasterCodec {
         else {
             throw WBError.invalidData("导出 PNG 标记校验失败。")
         }
-        let payload = Data("Description\0Magic WB DERIVED".utf8)
+        let payload = Data("Description\0Open WB DERIVED".utf8)
         let typeBytes = Data("tEXt".utf8)
         var crcInput = Data()
         crcInput.append(typeBytes)

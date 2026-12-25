@@ -1,8 +1,8 @@
 import SwiftUI
 
-struct MagicWBSettingsView: View {
+struct OpenWBSettingsView: View {
     @ObservedObject var state: AppState
-    #if MAGICWB_APPSTORE
+    #if OPENWB_APPSTORE
     @ObservedObject var store: StorePurchases
     @State private var showingStoreOffer = false
     #endif
@@ -38,7 +38,7 @@ struct MagicWBSettingsView: View {
                     }
                 }
 
-                #if MAGICWB_APPSTORE
+                #if OPENWB_APPSTORE
                 WorkspaceCard("完整功能") {
                     HStack {
                         Text("授权状态")
@@ -98,7 +98,7 @@ struct MagicWBSettingsView: View {
         }
     }
 
-    #if MAGICWB_APPSTORE
+    #if OPENWB_APPSTORE
     private var storeStatusText: String {
         switch store.access {
         case .checking: return "正在检查…"

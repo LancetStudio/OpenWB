@@ -1,4 +1,4 @@
-#if MAGICWB_APPSTORE
+#if OPENWB_APPSTORE
 import Foundation
 import Security
 import StoreKit
@@ -21,7 +21,7 @@ struct StoreOwner: Hashable, Sendable {
     }
 
     private var marker: URL {
-        URL.applicationSupportDirectory.appending(path: "MagicWB-Store-\(environment)")
+        URL.applicationSupportDirectory.appending(path: "OpenWB-Store-\(environment)")
     }
 
     private enum MarkerRead {

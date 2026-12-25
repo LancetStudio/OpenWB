@@ -5,7 +5,8 @@ enum ExposureCodec {
     static let maxFileBytes = 384 * 1024 * 1024
     static let maxTotalPixels = 80 * 1024 * 1024
     static let maxPlanes = 128
-    static let derivedBadge = "Magic WB DERIVED"
+    static let derivedBadge = "Open WB DERIVED"
+    static let legacyDerivedBadge = "Magic WB DERIVED"
 
     private struct RawPlane {
         let width: Int
@@ -22,8 +23,10 @@ enum ExposureCodec {
         var ambiguous = false
     }
 
-    private static let trailerPrefix = Data("\nMagic WB DERIVED\n".utf8)
-    private static let trailerSuffix = Data("\nMagic WB DERIVED END\n".utf8)
+    private static let trailerPrefix = Data("\nOpen WB DERIVED\n".utf8)
+    private static let trailerSuffix = Data("\nOpen WB DERIVED END\n".utf8)
+    private static let legacyTrailerPrefix = Data("\nMagic WB DERIVED\n".utf8)
+    private static let legacyTrailerSuffix = Data("\nMagic WB DERIVED END\n".utf8)
 
     static func isInstrumentExtension(_ ext: String) -> Bool {
         ["scn", "mscn", "1sc", "clx", "fcz"].contains(ext.lowercased())
@@ -283,7 +286,9 @@ enum ExposureCodec {
                     }
                     guard raw.count <= 4 * 1024 * 1024 else { throw malformed() }
                     let xml = String(decoding: raw, as: UTF8.self)
-                    if xml.contains(derivedBadge) || xml.range(of: #"<MagicWBProvenance\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                    if xml.contains(derivedBadge) ||
+                        xml.contains(legacyDerivedBadge) ||
+                        xml.range(of: #"<(?:OpenWB|MagicWB)Provenance\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
                         metadata.derived = true
                     }
                     if desc == "itemheadertag" {
@@ -476,7 +481,7 @@ enum ExposureCodec {
         let raw = bytes.subdata(in: b130.start..<b130.end)
         // Check header text for derived badge
         let headerText = String(decoding: bytes.subdata(in: 0..<b130.start), as: UTF8.self)
-        if headerText.contains(derivedBadge) {
+        if headerText.contains(derivedBadge) || headerText.contains(legacyDerivedBadge) {
             metadata.derived = true
         }
         return [RawPlane(width: w, height: h, raw: raw, bits: bpp * 8, bottomUp: true, label: "", displayInverted: nil)]
@@ -523,25 +528,33 @@ enum ExposureCodec {
     }
 
     private static func splitTrailer(_ bytes: Data, metadata: inout ParseMetadata) throws -> Data {
-        let footer = bytes.count - trailerSuffix.count - 8
-        guard footer >= 0 else { return bytes }
-        guard bytes.subdata(in: (footer + 8)..<bytes.count) == trailerSuffix else { return bytes }
-        let n = Int(bytes.readUInt32LE(at: footer))
-        let start = footer - n - trailerPrefix.count
-        guard start >= 1, n <= 1024 * 1024,
-              bytes.subdata(in: start..<(start + trailerPrefix.count)) == trailerPrefix,
-              ZlibCodec.crc32(bytes.subdata(in: 0..<footer)) == bytes.readUInt32LE(at: footer + 4)
-        else {
-            throw WBError.invalidData("派生记录不完整或校验失败，无法确认图像来源。")
+        let pairs: [(Data, Data)] = [
+            (trailerPrefix, trailerSuffix),
+            (legacyTrailerPrefix, legacyTrailerSuffix),
+        ]
+        for (prefix, suffix) in pairs {
+            let footer = bytes.count - suffix.count - 8
+            guard footer >= 0 else { continue }
+            guard bytes.subdata(in: (footer + 8)..<bytes.count) == suffix else { continue }
+            let n = Int(bytes.readUInt32LE(at: footer))
+            let start = footer - n - prefix.count
+            guard start >= 1, n <= 1024 * 1024,
+                  bytes.subdata(in: start..<(start + prefix.count)) == prefix,
+                  ZlibCodec.crc32(bytes.subdata(in: 0..<footer)) == bytes.readUInt32LE(at: footer + 4)
+            else {
+                throw WBError.invalidData("派生记录不完整或校验失败，无法确认图像来源。")
+            }
+            let jsonData = bytes.subdata(in: (footer - n)..<footer)
+            guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let label = obj["processingLabel"] as? String,
+                  label == derivedBadge || label == legacyDerivedBadge
+            else {
+                throw WBError.invalidData("派生记录不完整或校验失败，无法确认图像来源。")
+            }
+            metadata.derived = true
+            return bytes.subdata(in: 0..<start)
         }
-        let jsonData = bytes.subdata(in: (footer - n)..<footer)
-        guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-              (obj["processingLabel"] as? String) == derivedBadge
-        else {
-            throw WBError.invalidData("派生记录不完整或校验失败，无法确认图像来源。")
-        }
-        metadata.derived = true
-        return bytes.subdata(in: 0..<start)
+        return bytes
     }
 
     // MARK: - Derived Single-Channel 16-bit SCN Conversion Writer
@@ -571,8 +584,8 @@ enum ExposureCodec {
             .replacingOccurrences(of: ":", with: ".")
         let docID = UUID().uuidString.lowercased()
         let token = docID.replacingOccurrences(of: "-", with: "")
-        let outer = "MagicWB-document-" + token
-        let inner = "MagicWB-image-" + token
+        let outer = "OpenWB-document-" + token
+        let inner = "OpenWB-image-" + token
         let leaf = (sourceName as NSString).lastPathComponent
 
         var channelDict: [String: Any] = [
@@ -594,7 +607,7 @@ enum ExposureCodec {
         }
 
         var provenance: [String: Any] = [
-            "software": "Magic WB 2.0",
+            "software": "Open WB 2.0",
             "status": "DERIVED",
             "processingLabel": derivedBadge,
             "createdAt": stamp,
@@ -613,7 +626,7 @@ enum ExposureCodec {
         guard history.utf8.count <= 1024 * 1024 else { throw WBError.limitExceeded("SCN 转换记录过大。") }
 
         let escapedSource = xmlEscape(leaf)
-        let author = "<FileAuthoringInfo><applicationName>Magic WB</applicationName><version>2.0</version></FileAuthoringInfo>"
+        let author = "<FileAuthoringInfo><applicationName>Open WB</applicationName><version>2.0</version></FileAuthoringInfo>"
         let origin = "<document_id>\(docID)</document_id>\n<processing_date>\(stamp)</processing_date>\n<description>\(derivedBadge) conversion</description>\n"
 
         let itemXML = Data("""
@@ -629,7 +642,7 @@ enum ExposureCodec {
           <transform low_frac="0" high_frac="1" invert="false" gamma="1" highlight_saturate="false"/>
           <colormap>Gray</colormap>
         </scan_0>
-        <MagicWBProvenance format="application/json">\(history)</MagicWBProvenance>
+        <OpenWBProvenance format="application/json">\(history)</OpenWBProvenance>
         </root>
 
         """.utf8)
@@ -676,9 +689,9 @@ enum ExposureCodec {
 
         var out = Data()
         out.reserveCapacity(pixelByteCount + itemXML.count + imageXML.count + protocolXML.count + 2048)
-        out.append(Data(("MIME-Version: 1.0 (Magic WB DERIVED; NOT Generated by Image Lab)\r\n" +
+        out.append(Data(("MIME-Version: 1.0 (Open WB DERIVED; NOT Generated by Image Lab)\r\n" +
             header(outerMime, "Image Lab Image File", "middle", nil,
-                   extra: "X-Magic-WB-Derived: true\r\nX-Author: Magic WB\r\nX-Document-ID: \(docID)\r\n")).utf8))
+                   extra: "X-Open-WB-Derived: true\r\nX-Author: Open WB\r\nX-Document-ID: \(docID)\r\n")).utf8))
         out.append(part(outer, xmlType, "ItemHeaderTag", "first", itemXML.count))
         out.append(itemXML)
         out.append(part(outer, innerMime, "ScanImageTag0", "first"))

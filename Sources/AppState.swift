@@ -109,7 +109,7 @@ final class AppState: ObservableObject {
 
     // Optional user-authorized Copy Folder (App Sandbox security-scoped bookmark)
     @Published var copyFolderPathDisplay: String? = nil
-    private static let copyBookmarkKey = "MagicWB.CopyOutputFolderBookmark"
+    private static let copyBookmarkKey = "OpenWB.CopyOutputFolderBookmark"
 
     private var nextStateID = 1
     private var renderTask: Task<Void, Never>?
@@ -120,7 +120,7 @@ final class AppState: ObservableObject {
     private var sliderUndoActive = false
     private var bannerClearTask: Task<Void, Never>?
 
-    #if MAGICWB_APPSTORE
+    #if OPENWB_APPSTORE
     let store = StorePurchases()
     private var deferredLaunchURLs: [URL] = []
 
@@ -140,7 +140,7 @@ final class AppState: ObservableObject {
     #endif
 
     var canWork: Bool {
-        #if MAGICWB_APPSTORE
+        #if OPENWB_APPSTORE
         return store.allowsWork()
         #else
         return true
@@ -494,7 +494,7 @@ final class AppState: ObservableObject {
 
     static var supportedImageContentTypes: [UTType] {
         var types: [UTType] = [.tiff, .png, .jpeg, .bmp, .webP, .zip]
-        for ext in ["fcz", "scn", "mscn", "1sc", "clx", "magicwb"] {
+        for ext in ["fcz", "scn", "mscn", "1sc", "clx", "openwb", "magicwb"] {
             if let t = UTType(filenameExtension: ext) { types.append(t) }
         }
         return types
@@ -516,12 +516,16 @@ final class AppState: ObservableObject {
     func presentOpenProjectPanel() {
         guard canWork else { return }
         let panel = NSOpenPanel()
-        panel.title = "打开 Magic WB 项目 (.magicwb)"
+        panel.title = "打开 Open WB 项目 (.openwb / .magicwb)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if let projType = UTType(filenameExtension: "magicwb") {
-            panel.allowedContentTypes = [projType]
+        var projectTypes: [UTType] = []
+        for ext in ["openwb", "magicwb"] {
+            if let t = UTType(filenameExtension: ext) { projectTypes.append(t) }
+        }
+        if !projectTypes.isEmpty {
+            panel.allowedContentTypes = projectTypes
         }
         if panel.runModal() == .OK, let url = panel.url {
             openURLs([url])
@@ -530,7 +534,7 @@ final class AppState: ObservableObject {
 
     func openURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        #if MAGICWB_APPSTORE
+        #if OPENWB_APPSTORE
         guard canWork else {
             if store.access == .checking || store.access == .locked {
                 deferredLaunchURLs.append(contentsOf: urls)
@@ -581,10 +585,11 @@ final class AppState: ObservableObject {
                     }
                     let bytes = try Data(contentsOf: url)
                     let ext = url.pathExtension.lowercased()
+                    let isProject = ext == "openwb" || ext == "magicwb"
                     let res = try WBFileLoader.load(
                         bytes: bytes,
                         fileName: url.lastPathComponent,
-                        sourceURL: ext == "magicwb" || ext == "zip" ? nil : url,
+                        sourceURL: isProject || ext == "zip" ? nil : url,
                         allowArchive: true,
                         remainingDecodedBytes: remainingBudget
                     )
@@ -595,7 +600,7 @@ final class AppState: ObservableObject {
                     remainingBudget = max(0, remainingBudget - used)
                     loadedFrames.append(contentsOf: res.frames)
                     allWarnings.append(contentsOf: res.warnings)
-                    if res.mustSaveAsNewProject { mustSaveNew = true }
+                    if res.mustSaveAsNewProject || ext == "magicwb" { mustSaveNew = true }
                     if res.isExperimentalCLX { hasCLX = true }
 
                     // Protect every non-project source file, every ZIP, and every legacy project from overwrite
@@ -603,13 +608,13 @@ final class AppState: ObservableObject {
                     let ridData: Data? = (rv?.fileResourceIdentifier).flatMap {
                         try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
                     }
-                    if ext != "magicwb" || res.mustSaveAsNewProject {
+                    if !isProject || res.mustSaveAsNewProject || ext == "magicwb" {
                         newProtectedPaths.append(stdPath)
                         if let ridData { newProtectedIDs.append(ridData) }
                     }
-                    if ext == "magicwb" {
+                    if isProject {
                         projectCountOpened += 1
-                        if !res.mustSaveAsNewProject {
+                        if !res.mustSaveAsNewProject && ext == "openwb" {
                             openedProjectURL = url
                         }
                     }
@@ -991,10 +996,10 @@ final class AppState: ObservableObject {
             targetURL = existing
         } else {
             let panel = NSSavePanel()
-            panel.title = mustSaveAsNewProject ? "另存为新 Magic WB 项目" : "保存 Magic WB 项目"
-            let base = frames.count == 1 ? WBFileLoader.stem(frames[0].name) : "Magic WB 项目"
-            panel.nameFieldStringValue = "\(base).magicwb"
-            if let projType = UTType(filenameExtension: "magicwb") {
+            panel.title = mustSaveAsNewProject ? "另存为新 Open WB 项目" : "保存 Open WB 项目"
+            let base = frames.count == 1 ? WBFileLoader.stem(frames[0].name) : "Open WB 项目"
+            panel.nameFieldStringValue = "\(base).openwb"
+            if let projType = UTType(filenameExtension: "openwb") {
                 panel.allowedContentTypes = [projType]
             }
             guard panel.runModal() == .OK, let chosen = panel.url else { return }
@@ -1071,7 +1076,7 @@ final class AppState: ObservableObject {
         let panel = NSSavePanel()
         panel.title = opts.isMerge ? "导出合并图" : "导出图像"
         if let zipArchive {
-            panel.nameFieldStringValue = "\(WBFileLoader.stem(zipArchive.name))_MagicWB.zip"
+            panel.nameFieldStringValue = "\(WBFileLoader.stem(zipArchive.name))_OpenWB.zip"
             panel.allowedContentTypes = [.zip]
         } else {
             let previewName: String

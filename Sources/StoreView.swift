@@ -1,4 +1,4 @@
-#if MAGICWB_APPSTORE
+#if OPENWB_APPSTORE
 import SwiftUI
 
 struct StoreWorkspace: View {

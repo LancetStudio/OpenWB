@@ -8,18 +8,18 @@
       "internalID": "A4F1C310-77B2-4158-A12C-2F3C4E8A0001",
       "localizations": [
         {
-          "description": "免费试用 Magic WB 全部功能 3 天，不自动扣费。",
+          "description": "免费试用 Open WB 全部功能 3 天，不自动扣费。",
           "displayName": "3 天试用",
           "locale": "zh_CN"
         },
         {
-          "description": "Try all Magic WB features free for 3 days.",
+          "description": "Try all Open WB features free for 3 days.",
           "displayName": "3-day Trial",
           "locale": "en_US"
         }
       ],
       "productID": "com.siweili.product0003.trial3days",
-      "referenceName": "Magic WB 3-day Trial",
+      "referenceName": "Open WB 3-day Trial",
       "type": "NonConsumable"
     },
     {
@@ -28,18 +28,18 @@
       "internalID": "B82D5C21-6FE7-42DD-BC51-FFA0AC220002",
       "localizations": [
         {
-          "description": "一次购买，永久解锁 Magic WB 全部功能。",
+          "description": "一次购买，永久解锁 Open WB 全部功能。",
           "displayName": "永久解锁",
           "locale": "zh_CN"
         },
         {
-          "description": "One-time purchase to unlock all Magic WB features.",
+          "description": "One-time purchase to unlock all Open WB features.",
           "displayName": "Lifetime Unlock",
           "locale": "en_US"
         }
       ],
       "productID": "com.siweili.product0003.lifetime",
-      "referenceName": "Magic WB Lifetime",
+      "referenceName": "Open WB Lifetime",
       "type": "NonConsumable"
     }
   ],

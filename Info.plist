@@ -5,22 +5,24 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>Magic WB</string>
+	<string>Open WB</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleTypeExtensions</key>
 			<array>
+				<string>openwb</string>
 				<string>magicwb</string>
 			</array>
 			<key>CFBundleTypeName</key>
-			<string>Magic WB 项目</string>
+			<string>Open WB 项目</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>LSHandlerRank</key>
 			<string>Owner</string>
 			<key>LSItemContentTypes</key>
 			<array>
+				<string>org.openwb.project</string>
 				<string>org.magicwb.project</string>
 			</array>
 		</dict>
@@ -49,11 +51,11 @@
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>org.magicwb.image.fcz</string>
-				<string>org.magicwb.image.scn</string>
-				<string>org.magicwb.image.mscn</string>
-				<string>org.magicwb.image.1sc</string>
-				<string>org.magicwb.image.clx</string>
+				<string>org.openwb.image.fcz</string>
+				<string>org.openwb.image.scn</string>
+				<string>org.openwb.image.mscn</string>
+				<string>org.openwb.image.1sc</string>
+				<string>org.openwb.image.clx</string>
 				<string>public.tiff</string>
 				<string>public.png</string>
 				<string>public.jpeg</string>
@@ -72,7 +74,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Magic WB</string>
+	<string>Open WB</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -97,14 +99,14 @@
 				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>Magic WB 项目</string>
+			<string>Open WB 项目</string>
 			<key>UTTypeIdentifier</key>
-			<string>org.magicwb.project</string>
+			<string>org.openwb.project</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
 				<array>
-					<string>magicwb</string>
+					<string>openwb</string>
 				</array>
 			</dict>
 		</dict>
@@ -117,9 +119,26 @@
 				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
+			<string>旧版 Magic WB 项目</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.magicwb.project</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>magicwb</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
 			<string>FluorChem E FCZ 曝光图</string>
 			<key>UTTypeIdentifier</key>
-			<string>org.magicwb.image.fcz</string>
+			<string>org.openwb.image.fcz</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
@@ -136,7 +155,7 @@
 			<key>UTTypeDescription</key>
 			<string>Bio-Rad Image Lab SCN 曝光图</string>
 			<key>UTTypeIdentifier</key>
-			<string>org.magicwb.image.scn</string>
+			<string>org.openwb.image.scn</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
@@ -153,7 +172,7 @@
 			<key>UTTypeDescription</key>
 			<string>Bio-Rad Image Lab MSCN 多通道曝光图</string>
 			<key>UTTypeIdentifier</key>
-			<string>org.magicwb.image.mscn</string>
+			<string>org.openwb.image.mscn</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
@@ -170,7 +189,7 @@
 			<key>UTTypeDescription</key>
 			<string>Bio-Rad Quantity One 1SC 曝光图</string>
 			<key>UTTypeIdentifier</key>
-			<string>org.magicwb.image.1sc</string>
+			<string>org.openwb.image.1sc</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
@@ -187,7 +206,7 @@
 			<key>UTTypeDescription</key>
 			<string>CLX 曝光图</string>
 			<key>UTTypeIdentifier</key>
-			<string>org.magicwb.image.clx</string>
+			<string>org.openwb.image.clx</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>

@@ -560,7 +560,7 @@ enum WBFileLoader {
         }
 
         let ext = (fileName as NSString).pathExtension.lowercased()
-        if ext == "magicwb" && allowArchive {
+        if (ext == "openwb" || ext == "magicwb") && allowArchive {
             return try WBProjectCodec.unpack(bytes: bytes, remainingDecodedBytes: remainingDecodedBytes)
         }
 
@@ -856,7 +856,7 @@ enum WBProjectCodec {
         }
 
         let root: [String: Any] = [
-            "app": "Magic WB",
+            "app": "Open WB",
             "version": 2,
             "sources": sourcesArray,
             "frames": framesArray,
@@ -870,7 +870,8 @@ enum WBProjectCodec {
 
     static func unpack(bytes: Data, remainingDecodedBytes: Int) throws -> WBImportResult {
         guard let root = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-              (root["app"] as? String) == "Magic WB",
+              let appName = root["app"] as? String,
+              appName == "Open WB" || appName == "Magic WB",
               let version = root["version"] as? Int, [1, 2, 3].contains(version),
               let rawFrames = root["frames"] as? [[String: Any]],
               !rawFrames.isEmpty, rawFrames.count <= WBFileLoader.maxWorkspaceFrames
@@ -1144,12 +1145,16 @@ enum WBExporter {
 
     static func derivedFileName(stemName: String, ext: String) -> String {
         var cleaned = WBFileLoader.stem(stemName)
-        while cleaned.lowercased().hasSuffix("_magicwb_derived") {
-            cleaned = String(cleaned.dropLast("_magicwb_derived".count))
+        while cleaned.lowercased().hasSuffix("_openwb_derived") || cleaned.lowercased().hasSuffix("_magicwb_derived") {
+            if cleaned.lowercased().hasSuffix("_openwb_derived") {
+                cleaned = String(cleaned.dropLast("_openwb_derived".count))
+            } else {
+                cleaned = String(cleaned.dropLast("_magicwb_derived".count))
+            }
         }
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " ."))
         if cleaned.isEmpty { cleaned = "Image" }
-        return "\(String(cleaned.prefix(52)))_MagicWB_DERIVED.\(ext)"
+        return "\(String(cleaned.prefix(52)))_OpenWB_DERIVED.\(ext)"
     }
 
     /// Saves display copy preserving input bit depth (TIFF -> TIFF, others -> PNG), no annotations.

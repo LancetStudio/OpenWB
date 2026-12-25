@@ -435,11 +435,11 @@ enum ZipArchive {
                 if isDir && (name == "./" || name == ".\\") { continue }
                 let trimmed = isDir ? String(name.dropLast()) : name
                 let key = try normalizedPathKey(trimmed, allowSourceForm: true)
-                if key == "MAGIC WB" && !isDir {
-                    throw WBError.invalidData("原 ZIP 中已有名为 Magic WB 的文件，无法创建结果目录。")
+                if key == "OPEN WB" && !isDir {
+                    throw WBError.invalidData("原 ZIP 中已有名为 Open WB 的文件，无法创建结果目录。")
                 }
                 taken.insert(key)
-                if key.hasPrefix("MAGIC WB/") {
+                if key.hasPrefix("OPEN WB/") {
                     let parts = key.split(separator: "/", maxSplits: 2)
                     if parts.count >= 2 {
                         taken.insert("\(parts[0])/\(parts[1])")
@@ -530,7 +530,7 @@ enum ZipArchive {
         }
         for i in 1...(maxEntries + 1) {
             let candidate = i == 1 ? leaf : "\(base) (\(i))\(dotExt)"
-            let full = "Magic WB/\(candidate)"
+            let full = "Open WB/\(candidate)"
             let key = try normalizedPathKey(full)
             if taken.contains(key) { continue }
             guard candidate.utf8.count <= 255 else {
@@ -543,7 +543,7 @@ enum ZipArchive {
     }
 
     /// Creates a new ZIP containing all original records byte-for-byte (with optional
-    /// verified FCZ presentation replacements) plus new result files under `Magic WB/`.
+    /// verified FCZ presentation replacements) plus new result files under `Open WB/`.
     static func bundleResults(
         sourceZip: Data,
         additions: [ZipAddition],
