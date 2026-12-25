@@ -1,0 +1,58 @@
+{
+  "identifier": "D9E4B118-3A61-4F24-9C71-8A41F6D20003",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "0",
+      "familyShareable": false,
+      "internalID": "A4F1C310-77B2-4158-A12C-2F3C4E8A0001",
+      "localizations": [
+        {
+          "description": "免费试用 Magic WB 全部功能 3 天，不自动扣费。",
+          "displayName": "3 天试用",
+          "locale": "zh_CN"
+        },
+        {
+          "description": "Try all Magic WB features free for 3 days.",
+          "displayName": "3-day Trial",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.siweili.product0003.trial3days",
+      "referenceName": "Magic WB 3-day Trial",
+      "type": "NonConsumable"
+    },
+    {
+      "displayPrice": "68.00",
+      "familyShareable": false,
+      "internalID": "B82D5C21-6FE7-42DD-BC51-FFA0AC220002",
+      "localizations": [
+        {
+          "description": "一次购买，永久解锁 Magic WB 全部功能。",
+          "displayName": "永久解锁",
+          "locale": "zh_CN"
+        },
+        {
+          "description": "One-time purchase to unlock all Magic WB features.",
+          "displayName": "Lifetime Unlock",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.siweili.product0003.lifetime",
+      "referenceName": "Magic WB Lifetime",
+      "type": "NonConsumable"
+    }
+  ],
+  "settings": {
+    "_failTransactionsEnabled": false,
+    "_lastSynchronizedDate": 0,
+    "_locale": "zh_CN",
+    "_storefront": "CHN",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}

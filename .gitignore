@@ -1,0 +1,12 @@
+.DS_Store
+build/
+Archives/
+DerivedData/
+Marketing/
+*.xcarchive
+*.dmg
+*.pkg
+*.ipa
+Config/LocalSigning.xcconfig
+xcuserdata/
+*.xcuserstate
