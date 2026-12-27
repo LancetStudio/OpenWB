@@ -8,18 +8,25 @@ struct DecodedRasterPage: Sendable {
     var pixels: [UInt16]
     var bits: Int
     var label: String
-    var pngWindowRange: (lo: Int, hi: Int)?
+    var windowRange: (lo: Int, hi: Int)?
     var isDerived: Bool = false
+    // True only when decoding preserved the source's 16-bit grayscale samples.
+    var isNativeGray16: Bool = false
     var displayInverted: Bool?
     var calibration: WBDisplayCalibration?
     var originalArchivePath: String?
+    var legacyCalibrationChanged = false
+    var canExportDerivedFCZ: Bool = false
 }
 
 /// Pure-Swift lossless 8/16-bit TIFF & PNG decoder/encoder with strict validation.
 /// Never routes 16-bit scientific grayscale TIFF/PNG through an 8-bit display canvas.
 enum RasterCodec {
     static let maxPixels = 64 * 1024 * 1024
+    // Lossless grayscale copies must accommodate a full-size instrument plane.
+    static let maxGrayPixels = ExposureCodec.maxTotalPixels
     static let maxBlockBytes = 256 * 1024 * 1024
+    private static let displayTIFFDescription = "Open WB DERIVED DISPLAY"
 
     @inline(__always)
     private static func luma(_ r: Double, _ g: Double, _ b: Double) -> Double {
@@ -263,11 +270,11 @@ enum RasterCodec {
 
             let w = try one(256)
             let h = try one(257)
-            let pixelCount = try checkSize(w, h, remaining: remainingPixels)
-            remainingPixels -= pixelCount
-
             let samples = try one(277, default: 1)
             let photo = try one(262, default: samples == 1 ? 1 : -1)
+            let gray = samples == 1 && (photo == 0 || photo == 1)
+            let pixelCount = try checkSize(w, h, remaining: pages.isEmpty && gray ? maxGrayPixels : remainingPixels)
+            remainingPixels -= pixelCount
             let isColor = (photo == 2)
             let isPalette = (photo == 3)
             let baseSamples = isColor ? 3 : 1
@@ -447,7 +454,9 @@ enum RasterCodec {
                 pixels: oriented.pixels,
                 bits: isPalette ? 16 : max(8, depth),
                 label: "第 \(pages.count + 1) 页",
-                isDerived: isDerivedTIFF
+                windowRange: imageDesc == displayTIFFDescription ? (0, 65_535) : nil,
+                isDerived: isDerivedTIFF,
+                isNativeGray16: depth == 16 && samples == 1 && photo == 1
             ))
         }
 
@@ -455,13 +464,16 @@ enum RasterCodec {
         return pages
     }
 
-    static func writeTIFF(width w: Int, height h: Int, pixels: [UInt16], bits: Int = 16, markDerived: Bool = true) throws -> Data {
-        let count = try checkSize(w, h)
+    static func writeTIFF(
+        width w: Int, height h: Int, pixels: [UInt16], bits: Int = 16,
+        markDerived: Bool = true, displayBaked: Bool = false
+    ) throws -> Data {
+        let count = try checkSize(w, h, remaining: maxGrayPixels)
         guard pixels.count == count, bits == 8 || bits == 16 else {
             throw WBError.invalidData("导出 TIFF 时像素数据或位深无效。")
         }
         let byteCount = count * (bits / 8)
-        let descBytes = Data("Open WB DERIVED\0".utf8)
+        let descBytes = Data(((displayBaked ? displayTIFFDescription : "Open WB DERIVED") + "\0").utf8)
         let swBytes = Data("Open WB\0".utf8)
 
         // Tag order MUST be strictly ascending per TIFF 6.0 spec.
@@ -531,7 +543,35 @@ enum RasterCodec {
 
     // MARK: - PNG Decode / Encode
 
-    static func decodePNG(_ src: Data) throws -> DecodedRasterPage {
+    // ImageIO may skip eXIf after IDAT. Read only the inline SHORT orientation in TIFF IFD0.
+    private static func pngOrientation(_ src: Data, start: Int, end: Int) -> Int? {
+        var base = start
+        if end - base >= 6, src[base..<(base + 6)].elementsEqual("Exif\0\0".utf8) { base += 6 }
+        guard end - base >= 8 else { return nil }
+        let order = src.readUInt16BE(at: base)
+        guard order == 0x4949 || order == 0x4D4D else { return nil }
+        func short(_ offset: Int) -> Int {
+            Int(order == 0x4949 ? src.readUInt16LE(at: offset) : src.readUInt16BE(at: offset))
+        }
+        func long(_ offset: Int) -> Int {
+            Int(order == 0x4949 ? src.readUInt32LE(at: offset) : src.readUInt32BE(at: offset))
+        }
+        guard short(base + 2) == 42 else { return nil }
+        let directory = base + long(base + 4)
+        guard directory >= base + 8, directory + 2 <= end else { return nil }
+        let count = short(directory)
+        guard count <= (end - directory - 2) / 12 else { return nil }
+        for index in 0..<count {
+            let entry = directory + 2 + 12 * index
+            if short(entry) == 274 && short(entry + 2) == 3 && long(entry + 4) == 1 {
+                let value = short(entry + 8)
+                return (1...8).contains(value) ? value : nil
+            }
+        }
+        return nil
+    }
+
+    static func decodePNG(_ src: Data, rejectExifOrientation: Bool = false) throws -> DecodedRasterPage {
         guard src.count >= 33,
               src.readUInt32BE(at: 0) == 0x8950_4E47,
               src.readUInt32BE(at: 4) == 0x0D0A_1A0A,
@@ -548,7 +588,7 @@ enum RasterCodec {
         let compressionMethod = src[26]
         let filterMethod = src[27]
         let interlace = Int(src[28])
-        let pixelCount = try checkSize(w, h)
+        let pixelCount = try checkSize(w, h, remaining: colorType == 0 ? maxGrayPixels : maxPixels)
 
         let systemDecode = (colorType == 3 || bits < 8)
         let channelsByType: [Int: Int] = [0: 1, 2: 3, 4: 2, 6: 4]
@@ -567,6 +607,7 @@ enum RasterCodec {
         var transparent: [Int]?
         var pngWindow: (lo: Int, hi: Int)?
         var derived = false
+        var orientation: Int?
 
         var pos = 8
         while pos + 12 <= src.count {
@@ -590,6 +631,11 @@ enum RasterCodec {
                 guard len == 0 else { throw WBError.invalidData("PNG 结束块无效。") }
                 ended = true
                 break
+            } else if tag == "eXIf", orientation == nil {
+                orientation = pngOrientation(src, start: start, end: end)
+                if rejectExifOrientation, let o = orientation, o != 1 {
+                    throw WBError.verificationFailed("旧项目中的 FCZ 曝光图包含 EXIF 方向信息，无法安全复用旧标注，请重新导入原始 FCZ 并核对标注。")
+                }
             } else if tag == "tEXt" && len < 64 {
                 let note = String(decoding: src.subdata(in: start..<end), as: UTF8.self)
                 if note == "Description\0Open WB DERIVED" || note == "Description\0Magic WB DERIVED" {
@@ -627,8 +673,9 @@ enum RasterCodec {
 
         guard ended, !idat.isEmpty else { throw WBError.invalidData("PNG 数据不完整。") }
         if systemDecode {
-            var page = try decodeViaImageIO(src)
+            var page = try decodeViaImageIO(src, orientation: orientation)
             page.isDerived = derived
+            page.windowRange = pngWindow
             return page
         }
 
@@ -710,14 +757,16 @@ enum RasterCodec {
             }
         }
 
+        let oriented = applyOrientation(width: w, height: h, pixels: pixels, orientation: orientation ?? 1)
         return DecodedRasterPage(
-            width: w,
-            height: h,
-            pixels: pixels,
+            width: oriented.width,
+            height: oriented.height,
+            pixels: oriented.pixels,
             bits: bits,
             label: "第 1 页",
-            pngWindowRange: pngWindow,
-            isDerived: derived
+            windowRange: pngWindow,
+            isDerived: derived,
+            isNativeGray16: bits == 16 && colorType == 0 && transparent == nil
         )
     }
 
@@ -729,7 +778,7 @@ enum RasterCodec {
         windowRange: (lo: Int, hi: Int)? = nil,
         markDerived: Bool = true
     ) throws -> Data {
-        let count = try checkSize(w, h)
+        let count = try checkSize(w, h, remaining: maxGrayPixels)
         guard pixels.count == count, bits == 8 || bits == 16 else {
             throw WBError.invalidData("导出 PNG 时像素数据或位深无效。")
         }
@@ -841,7 +890,13 @@ enum RasterCodec {
         return try decodeViaImageIO(src)
     }
 
-    private static func decodeViaImageIO(_ src: Data) throws -> DecodedRasterPage {
+    private static func imageOrientation(_ source: CGImageSource) -> Int {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        return (1...8).contains(orientation) ? orientation : 1
+    }
+
+    private static func decodeViaImageIO(_ src: Data, orientation: Int? = nil) throws -> DecodedRasterPage {
         guard let source = CGImageSourceCreateWithData(src as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else {
@@ -875,6 +930,9 @@ enum RasterCodec {
             let g = Int(luma(Double(rgba[p]), Double(rgba[p + 1]), Double(rgba[p + 2])).rounded())
             pixels[i] = UInt16(min(255, max(0, g)) * 257)
         }
-        return DecodedRasterPage(width: w, height: h, pixels: pixels, bits: 8, label: "第 1 页")
+        let oriented = applyOrientation(width: w, height: h, pixels: pixels, orientation: orientation ?? imageOrientation(source))
+        return DecodedRasterPage(
+            width: oriented.width, height: oriented.height, pixels: oriented.pixels, bits: 8, label: "第 1 页"
+        )
     }
 }

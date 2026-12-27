@@ -147,6 +147,35 @@ struct OpenWBApp: App {
 
                 Divider()
 
+                Button("自由旋转模式") {
+                    state.activeTool = .rotate
+                }
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
+
+                Button("向左旋转 90°") {
+                    state.rotateLeft90()
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
+
+                Button("向右旋转 90°") {
+                    state.rotateRight90()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
+
+                Button("旋转 180°") {
+                    state.rotate180()
+                }
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
+
+                Button("重置旋转") {
+                    state.resetRotation()
+                }
+                .disabled(state.activeFrame?.isRotated != true || state.isBusy || !state.canWork)
+
+                Divider()
+
                 Button("导入 Marker…") {
                     state.presentImportMarkerPanel()
                 }
@@ -189,8 +218,12 @@ struct OpenWBApp: App {
                     .keyboardShortcut("1", modifiers: .option)
                     .disabled(state.activeFrame == nil || !state.canWork)
 
-                Button("画泳道框模式") { state.activeTool = .lane }
+                Button("自由旋转模式") { state.activeTool = .rotate }
                     .keyboardShortcut("2", modifiers: .option)
+                    .disabled(state.activeFrame == nil || !state.canWork)
+
+                Button("画泳道框模式") { state.activeTool = .lane }
+                    .keyboardShortcut("3", modifiers: .option)
                     .disabled(state.activeFrame == nil || !state.canWork)
 
                 Button("Marker 对齐模式") {
@@ -200,7 +233,7 @@ struct OpenWBApp: App {
                         state.activeTool = .marker
                     }
                 }
-                .keyboardShortcut("3", modifiers: .option)
+                .keyboardShortcut("4", modifiers: .option)
                 .disabled(state.activeFrame == nil || !state.canWork)
 
                 Divider()

@@ -9,59 +9,54 @@ enum FCZCodec {
         return out.precomposedStringWithCanonicalMapping.lowercased()
     }
 
+    private static func isPreviewPNG(_ name: String) -> Bool {
+        name.lowercased().range(of: #"^preview[_-]?\d*\.png$"#, options: .regularExpression) != nil
+    }
+
     private static func isPreview(_ name: String) -> Bool {
         let lower = name.lowercased()
-        if lower.hasPrefix("thumb") { return true }
-        return lower.range(of: #"^preview(?:[_-]?\d*)?\.png$"#, options: .regularExpression) != nil
+        return lower.hasPrefix("thumb") || isPreviewPNG(lower)
     }
 
-    private static func decodeXML(_ entry: ZipEntry?) throws -> String {
-        guard let entry else { return "" }
-        guard entry.bytes.count < 4 * 1024 * 1024 else {
-            throw WBError.invalidData("FCZ 的图像索引异常。")
+    private static func decodeXML(_ entry: ZipEntry?) throws -> InstrumentXML? {
+        guard let entry else { return nil }
+        guard entry.bytes.count < 4 * 1024 * 1024, let xml = String(data: entry.bytes, encoding: .utf8) else {
+            throw WBError.invalidData("FCZ 索引 XML 大小或编码异常。")
         }
-        guard let xml = String(data: entry.bytes, encoding: .utf8) else {
-            throw WBError.invalidData("FCZ 索引 XML 编码无效。")
-        }
-        if xml.range(of: #"<!DOCTYPE|<!ENTITY"#, options: [.regularExpression, .caseInsensitive]) != nil {
-            throw WBError.invalidData("不支持含有外部引用的 FCZ。")
-        }
-        return xml
+        return try InstrumentXML(xml)
     }
 
-    private static func xmlField(_ xml: String, _ key: String) -> String {
-        let pattern = "<\(key)(?:\\s[^>]*)?>([^<]*)</\(key)>"
-        guard let raw = ExposureCodec.firstRegexCapture(in: xml, pattern: pattern) else { return "" }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
+    private static func fields(_ block: XMLElement, _ key: String) -> [XMLElement] {
+        (block.children ?? []).compactMap { $0 as? XMLElement }.filter { $0.localName?.lowercased() == key }
     }
 
-    private static func imageBlocks(in xml: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"<image(?:\s[^>]*)?>([\s\S]*?)</image>"#, options: .caseInsensitive) else {
-            return []
-        }
-        let ns = xml as NSString
-        return regex.matches(in: xml, range: NSRange(location: 0, length: ns.length)).compactMap { m in
-            guard m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound else { return nil }
-            return ns.substring(with: m.range(at: 1))
-        }
+    private static func xmlField(_ block: XMLElement, _ key: String) -> String {
+        let matches = fields(block, key)
+        guard matches.count == 1, !(matches[0].children ?? []).contains(where: { $0 is XMLElement }) else { return "" }
+        return matches[0].stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private static func parseCalibration(from xml: String, bits: Int) -> WBDisplayCalibration? {
+    private static func referencedFile(_ block: XMLElement) throws -> String {
+        let keys = ["file_name", "file"]
+        let paths = keys.map { xmlField(block, $0) }.filter { !$0.isEmpty }
+        guard keys.allSatisfy({ fields(block, $0).count <= 1 }),
+              let path = paths.first, Set(paths.map(normalized)).count == 1 else {
+            throw WBError.invalidData("FCZ 图像索引缺少文件名或有冲突的引用。")
+        }
+        return path
+    }
+
+    private static func parseCalibration(bits: Int, field: (String) -> String) -> WBDisplayCalibration? {
         let factor = bits == 8 ? 257 : 1
-        guard let rawLo = Int(xmlField(xml, "black")),
-              let rawHi = Int(xmlField(xml, "white")),
+        guard let rawLo = Int(field("black")),
+              let rawHi = Int(field("white")),
               rawLo >= 0, rawHi >= 0, rawLo <= 65_535, rawHi <= 65_535
         else { return nil }
         let lo = rawLo * factor
         let hi = rawHi * factor
-        let gammaText = xmlField(xml, "gamma")
+        let gammaText = field("gamma")
         let gamma = gammaText.isEmpty ? 1.0 : (Double(gammaText) ?? -1)
-        let invStr = xmlField(xml, "invert").lowercased()
+        let invStr = field("invert").lowercased()
         let inv = (invStr == "true" || invStr == "1")
         guard lo >= 0, hi <= 65_535, hi > lo, gamma >= 0.01, gamma <= 100 else { return nil }
         return WBDisplayCalibration(lo: lo, hi: hi, gamma: gamma, inv: inv, bg: 0, round: false, rounding: nil)
@@ -99,8 +94,90 @@ enum FCZCodec {
 
     // MARK: - Read FCZ
 
-    static func read(bytes: Data) throws -> [DecodedRasterPage] {
-        let entries = try ZipArchive.unzip(bytes, mode: .fcz)
+    // Old projects stored only an ordinal. Reproduce the old indexer's references as a
+    // cross-check only. Never select or decode an exposure from these text matches.
+    private static func legacyField(_ block: String, _ key: String) -> String {
+        let pattern = "<\(key)(?:\\s[^>]*)?>([^<]*)</\(key)>"
+        guard let value = ExposureCodec.firstRegexCapture(in: block, pattern: pattern) else { return "" }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+    }
+
+    private static func verifiedLegacyBlocks(
+        archive: [ZipEntry], folder: String, aliases: [String: String], paths: [String]
+    ) throws -> [String] {
+        let mismatch = WBError.verificationFailed("旧项目的 FCZ 曝光图与当前索引不一致。为避免泳道错配，已停止打开。请重新导入原始 FCZ 并核对标注。")
+        let analysis = archive.first { $0.name.lowercased() == "analysis.xml" }
+        let run = archive.first { $0.name.lowercased() == "run.xml" }
+        guard let first = analysis ?? run, normalized(String(first.path.dropLast(first.name.count))) == folder else {
+            throw mismatch
+        }
+        let allPaths = Set(archive.map { normalized($0.path) })
+        let pattern = try NSRegularExpression(pattern: #"<image(?:\s[^>]*)?>([\s\S]*?)</image>"#, options: .caseInsensitive)
+        var seen = Set<String>()
+        var blocks: [String] = []
+        for (entry, isAnalysis) in [(analysis, true), (run, false)] {
+            guard let entry else { continue }
+            guard normalized(entry.path) == folder + entry.name.lowercased(),
+                  entry.bytes.count < 4 * 1024 * 1024, let xml = String(data: entry.bytes, encoding: .utf8) else { throw mismatch }
+            let ns = xml as NSString
+            for match in pattern.matches(in: xml, range: NSRange(location: 0, length: ns.length)) {
+                let block = ns.substring(with: match.range(at: 1))
+                var name = legacyField(block, isAnalysis ? "file_name" : "file")
+                if name.isEmpty { name = legacyField(block, isAnalysis ? "file" : "file_name") }
+                if name.isEmpty { continue }
+                if isAnalysis { name = aliases[normalized(name)] ?? name }
+                let relative = normalized(folder + name)
+                var key = allPaths.contains(relative) ? relative : normalized(name)
+                if !allPaths.contains(key) {
+                    // The legacy reader also allowed one unambiguous leaf match.
+                    guard let leaf = key.split(separator: "/").last.map(String.init),
+                          leaf.hasSuffix(".png"), !isPreview(leaf) else { throw mismatch }
+                    let candidates = archive.filter {
+                        normalized($0.name) == leaf &&
+                        !normalized($0.path).hasPrefix("open wb/") && !normalized($0.path).hasPrefix("magic wb/")
+                    }
+                    guard candidates.count == 1 else { throw mismatch }
+                    key = normalized(candidates[0].path)
+                }
+                if seen.insert(key).inserted {
+                    guard blocks.count < paths.count, paths[blocks.count] == key else { throw mismatch }
+                    blocks.append(block)
+                }
+            }
+        }
+        guard blocks.count == paths.count else { throw mismatch }
+        return blocks
+    }
+
+    static func read(bytes: Data, verifyLegacyChannels: Bool = false) throws -> [DecodedRasterPage] {
+        let archive = try ZipArchive.unzip(bytes, mode: .fcz)
+
+        // A root index is authoritative. Otherwise accept just one enclosing directory.
+        // Never pair analysis.xml and run.xml from different runs, or depend on ZIP order.
+        let folders = Set(archive.compactMap { entry -> String? in
+            guard ["analysis.xml", "run.xml"].contains(entry.name.lowercased()) else { return nil }
+            return normalized(String(entry.path.dropLast(entry.name.count)))
+        })
+        guard let first = folders.first else {
+            throw WBError.invalidData("未找到 FluorChem 的 analysis.xml 或 run.xml。")
+        }
+        guard folders.contains("") || folders.count == 1 else {
+            throw WBError.invalidData("FCZ 中存在多套索引，无法确定曝光图。")
+        }
+        let folder = folders.contains("") ? "" : first
+        // The image references and every generation of derived.json share the same relative root.
+        let folderDepth = folder.split(separator: "/").count
+        let entries = archive.compactMap { entry -> ZipEntry? in
+            if folder.isEmpty { return entry }
+            guard normalized(entry.path).hasPrefix(folder) else { return nil }
+            let relative = entry.path.split(separator: "/").dropFirst(folderDepth).joined(separator: "/")
+            return ZipEntry(name: entry.name, path: relative, bytes: entry.bytes)
+        }
         var lookup: [String: ZipEntry] = [:]
         for entry in entries {
             let key = normalized(entry.path)
@@ -109,28 +186,14 @@ enum FCZCodec {
             }
             lookup[key] = entry
         }
-
-        let indexEntry = entries.first { $0.name.lowercased() == "analysis.xml" }
-        let runEntry = entries.first { $0.name.lowercased() == "run.xml" }
-        guard let startEntry = indexEntry ?? runEntry else {
-            throw WBError.invalidData("未找到 FluorChem 的 analysis.xml 或 run.xml。")
-        }
-
-        let folder = String(startEntry.path.dropLast(startEntry.name.count))
+        let indexEntry = lookup["analysis.xml"]
         let analysisXML = try decodeXML(indexEntry)
-        let runXML = try decodeXML(runEntry)
-        let definitions = imageBlocks(in: analysisXML)
-        let acquired = imageBlocks(in: runXML)
+        let runXML = try decodeXML(lookup["run.xml"])
+        let definitions = try analysisXML?.elements("image") ?? []
+        let acquired = try runXML?.elements("image") ?? []
 
         func isProvenanceFolder(_ path: String) -> Bool {
-            let lower = path.lowercased()
-            return lower.hasPrefix("open wb/") || lower.hasPrefix("magic wb/")
-        }
-
-        let pngEntries = entries.filter {
-            $0.name.lowercased().hasSuffix(".png") &&
-            !isPreview($0.name) &&
-            !isProvenanceFolder($0.path)
+            path.lowercased().split(separator: "/").dropLast().contains { $0 == "open wb" || $0 == "magic wb" }
         }
 
         // Parse historical Open WB / legacy Magic WB provenance files in chronological generation order:
@@ -168,7 +231,7 @@ enum FCZCodec {
             guard hist.bytes.count <= 1024 * 1024,
                   let obj = try? JSONSerialization.jsonObject(with: hist.bytes) as? [String: Any],
                   (obj["status"] as? String) == "DERIVED",
-                  let sw = obj["software"] as? String, (sw.hasPrefix("Open WB") || sw.hasPrefix("Magic WB")),
+                  let sw = obj["software"] as? String, (sw.hasPrefix("OpenWB") || sw.hasPrefix("Open WB") || sw.hasPrefix("Magic WB")),
                   let rawLayers = obj["layers"] as? [[String: Any]],
                   let rawChannels = obj["channels"] as? [[String: Any]]
             else {
@@ -196,6 +259,9 @@ enum FCZCodec {
                     else {
                         throw WBError.invalidData("FCZ 派生映射校验失败。")
                     }
+                    guard aliases[apKey] == nil || aliases[apKey].map(normalized) == opKey else {
+                        throw WBError.invalidData("FCZ 派生数据中存在冲突的曝光图映射。")
+                    }
                     aliases[apKey] = originalPath
                 }
                 var viewCal: WBDisplayCalibration?
@@ -216,53 +282,51 @@ enum FCZCodec {
             records.append(HistoryRecord(layers: parsedLayers, expectedHashes: hashes))
         }
 
-        var files: [(entry: ZipEntry, xml: String)] = []
+        var files: [(entry: ZipEntry, xml: XMLElement)] = []
         var usedPaths = Set<String>()
 
-        func appendFile(_ name: String, xml: String) throws {
-            guard !name.isEmpty else { return }
-            let matched = lookup[normalized(folder + name)] ?? lookup[normalized(name)]
-            let fallbackName = normalized(name).split(separator: "/").last.map(String.init) ?? ""
-            let fallbacks = pngEntries.filter { normalized($0.name) == fallbackName }
-            guard let file = matched ?? (fallbacks.count == 1 ? fallbacks[0] : nil),
-                  file.name.lowercased().hasSuffix(".png"),
-                  !isPreview(file.name)
-            else {
-                throw WBError.invalidData("FCZ 引用了缺失的曝光图，已跳过预览图。")
+        func appendFile(_ name: String, xml: XMLElement) throws {
+            let key = normalized(name)
+            guard !isProvenanceFolder(key), let file = lookup[key],
+                  file.name.lowercased().hasSuffix(".png"), !isPreview(file.name) else {
+                throw WBError.invalidData("FCZ 引用的曝光图缺失或仅有预览图。")
             }
-            let key = normalized(file.path)
-            if !usedPaths.contains(key) {
-                usedPaths.insert(key)
+            if usedPaths.insert(key).inserted {
                 files.append((file, xml))
             }
         }
 
         for def in definitions {
-            let rawName = xmlField(def, "file_name").isEmpty ? xmlField(def, "file") : xmlField(def, "file_name")
+            let rawName = try referencedFile(def)
             let mapped = aliases[normalized(rawName)] ?? rawName
             try appendFile(mapped, xml: def)
         }
         for acq in acquired {
-            let rawName = xmlField(acq, "file").isEmpty ? xmlField(acq, "file_name") : xmlField(acq, "file")
-            try appendFile(rawName, xml: acq)
-        }
-        if files.isEmpty {
-            for png in pngEntries where png.bytes.count > 24 && png.bytes[24] == 16 {
-                try appendFile(png.path, xml: "")
-            }
+            try appendFile(referencedFile(acq), xml: acq)
         }
         guard !files.isEmpty else {
             throw WBError.invalidData("FCZ 中未找到可确认的曝光数据。")
         }
+        var legacyBlocks: [String]?
+        if verifyLegacyChannels {
+            // Earlier readers only recognized derived records at the archive root.
+            if !folder.isEmpty, !historyEntries.isEmpty || archive.contains(where: {
+                normalized($0.path).range(of: #"^(?:open|magic) wb/derived(?: \(\d+\))?\.json$"#, options: .regularExpression) != nil
+            }) {
+                throw WBError.verificationFailed("无法核实旧项目中 FCZ 派生图的来源，请重新导入原始 FCZ 并核对标注。")
+            }
+            legacyBlocks = try verifiedLegacyBlocks(archive: archive, folder: folder, aliases: aliases,
+                                                     paths: files.map { folder + normalized($0.entry.path) })
+        }
 
-        let dimBlock = ExposureCodec.firstRegexCapture(in: analysisXML, pattern: #"<image_size>([\s\S]*?)</image_size>"#) ?? ""
-        let expectedW = Int(xmlField(dimBlock, "x")) ?? 0
-        let expectedH = Int(xmlField(dimBlock, "y")) ?? 0
+        let dimBlock = try analysisXML?.elements("image_size").first
+        let expectedW = dimBlock.flatMap { Int(xmlField($0, "x")) } ?? 0
+        let expectedH = dimBlock.flatMap { Int(xmlField($0, "y")) } ?? 0
 
         var pages: [DecodedRasterPage] = []
         var totalPixels = 0
         for (file, xml) in files {
-            var page = try RasterCodec.decodePNG(file.bytes)
+            var page = try RasterCodec.decodePNG(file.bytes, rejectExifOrientation: verifyLegacyChannels)
             totalPixels += page.width * page.height
             guard totalPixels <= ExposureCodec.maxTotalPixels else {
                 throw WBError.limitExceeded("FCZ 总像素数过大。")
@@ -271,9 +335,14 @@ enum FCZCodec {
                 throw WBError.invalidData("曝光图尺寸与 FCZ 索引不符。")
             }
             page.label = file.name.replacingOccurrences(of: #"\.png$"#, with: "", options: [.regularExpression, .caseInsensitive])
-            page.calibration = parseCalibration(from: xml, bits: page.bits)
+            page.calibration = parseCalibration(bits: page.bits) { xmlField(xml, $0) }
+            if let legacyBlocks {
+                let block = legacyBlocks[pages.count]
+                let previous = parseCalibration(bits: page.bits) { legacyField(block, $0) }
+                page.legacyCalibrationChanged = previous != page.calibration
+            }
             page.displayInverted = page.calibration?.inv ?? false
-            page.originalArchivePath = file.path
+            page.originalArchivePath = folder + file.path
             // Preserve decoded PNG derived flag — never clear an imported derived PNG to false.
             pages.append(page)
         }
@@ -287,7 +356,7 @@ enum FCZCodec {
                 else {
                     throw WBError.invalidData("FCZ 派生层路径校验失败。")
                 }
-                let decoded = try RasterCodec.decodePNG(entry.bytes)
+                let decoded = try RasterCodec.decodePNG(entry.bytes, rejectExifOrientation: verifyLegacyChannels)
                 guard decoded.width == pages[layer.index].width,
                       decoded.height == pages[layer.index].height,
                       decoded.bits == pages[layer.index].bits
@@ -302,6 +371,7 @@ enum FCZCodec {
                 pages[layer.index].pixels = decoded.pixels
                 if let view = layer.view {
                     pages[layer.index].calibration = view
+                    pages[layer.index].legacyCalibrationChanged = false
                     pages[layer.index].displayInverted = view.inv
                 }
             }
@@ -311,7 +381,8 @@ enum FCZCodec {
         }
 
         // Optional display rounding calibration on unmodified single-channel FCZ
-        let displayCandidates = pngEntries.filter {
+        let displayCandidates = entries.filter {
+            $0.path == $0.name && $0.name.lowercased().hasSuffix(".png") && !isPreview($0.name) &&
             !usedPaths.contains(normalized($0.path)) && $0.bytes.count > 32 && $0.bytes[24] == 8
         }
         if pages.count == 1, displayCandidates.count == 1,
@@ -326,32 +397,24 @@ enum FCZCodec {
             }
         }
 
+        // Determine export availability during import, while the archive and index are already decoded.
+        if folder.isEmpty, pages.count == 1, let indexEntry, indexEntry.path == indexEntry.name,
+           definitions.count == 1, presentationFileKey(in: definitions[0]) != nil,
+           !isProvenanceFolder(files[0].entry.path) {
+            pages[0].canExportDerivedFCZ = true
+        }
         return pages
     }
 
     // MARK: - Single-Channel Verified Derived FCZ Writer
 
-    /// Returns true if the source FCZ has a clear single-image structure that supports
-    /// safe presentation-only derivation without altering original sensor files.
-    static func canDerivePresentation(sourceBytes: Data) -> Bool {
-        guard let entries = try? ZipArchive.unzip(sourceBytes, mode: .fcz),
-              let index = entries.first(where: { $0.path == $0.name && normalized($0.path) == "analysis.xml" }),
-              let xml = try? decodeXML(index)
-        else { return false }
-        let blocks = imageBlocks(in: xml)
-        guard blocks.count == 1 else { return false }
-        let key = xmlField(blocks[0], "file_name").isEmpty ? "file" : "file_name"
-        return [key, "black", "white", "gamma", "invert"].allSatisfy { !xmlField(blocks[0], $0).isEmpty }
-    }
-
-    private static func updateXMLField(_ xml: String, key: String, value: String) -> String {
-        let pattern = "(<\(key)(?:\\s[^>]*)?>)[^<]*(</\(key)>)"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return xml }
-        let ns = xml as NSString
-        guard let match = regex.firstMatch(in: xml, range: NSRange(location: 0, length: ns.length)) else { return xml }
-        let start = ns.substring(with: match.range(at: 1))
-        let end = ns.substring(with: match.range(at: 2))
-        return ns.replacingCharacters(in: match.range, with: "\(start)\(value)\(end)")
+    private static func presentationFileKey(in block: XMLElement) -> String? {
+        guard fields(block, "file_name").count + fields(block, "file").count == 1 else { return nil }
+        let key = xmlField(block, "file_name").isEmpty ? "file" : "file_name"
+        guard [key, "black", "white", "gamma", "invert"].allSatisfy({ !xmlField(block, $0).isEmpty }) else {
+            return nil
+        }
+        return key
     }
 
     private static func nearestResize(_ data: [UInt16], fromW: Int, fromH: Int, toW: Int, toH: Int) -> [UInt16] {
@@ -405,19 +468,18 @@ enum FCZCodec {
         }
         let runEntry = files.first(where: { $0.path == $0.name && normalized($0.path) == "run.xml" })
         let infoEntry = files.first(where: { $0.path == $0.name && normalized($0.path) == "info.xml" })
-        let xml = try decodeXML(indexEntry)
-        let runXML = try decodeXML(runEntry)
-        let blocks = imageBlocks(in: xml)
+        guard let xml = try decodeXML(indexEntry) else { throw WBError.invalidData("FCZ 缺少分析索引。") }
+        let acquired = try decodeXML(runEntry)?.elements("image") ?? []
+        let blocks = try xml.elements("image")
         guard blocks.count == 1 else {
             throw WBError.unsupported("多图 FCZ 不支持原格式回写，请改用 PNG 或 TIFF 导出。")
         }
-        let key = xmlField(blocks[0], "file_name").isEmpty ? "file" : "file_name"
-        guard [key, "black", "white", "gamma", "invert"].allSatisfy({ !xmlField(blocks[0], $0).isEmpty }) else {
+        guard let key = presentationFileKey(in: blocks[0]) else {
             throw WBError.unsupported("FCZ 分析参数结构不完整，请改用 PNG 或 TIFF 导出。")
         }
 
         var protectedNames: Set<String> = [normalized(originalPath)]
-        for item in imageBlocks(in: runXML) + blocks {
+        for item in acquired + blocks {
             for k in ["file", "file_name"] {
                 let ref = normalized(xmlField(item, k))
                 if !ref.isEmpty {
@@ -458,7 +520,6 @@ enum FCZCodec {
             xmlInv = false
         }
 
-        var updatedBlock = blocks[0]
         let updates: [(String, String)] = [
             (key, analysisPath),
             ("black", String(xmlLo)),
@@ -467,30 +528,26 @@ enum FCZCodec {
             ("invert", xmlInv ? "True" : "False"),
         ]
         for (k, v) in updates {
-            updatedBlock = updateXMLField(updatedBlock, key: k, value: v)
-            guard xmlField(updatedBlock, k) == v else {
+            guard let field = fields(blocks[0], k).first else {
                 throw WBError.verificationFailed("FCZ 分析图索引校验失败。")
             }
+            field.stringValue = v
         }
-        guard let blockRange = xml.range(of: blocks[0]) else {
-            throw WBError.verificationFailed("FCZ 分析块定位失败。")
+        let analysisData = xml.document.xmlData
+        // The history layer overrides the displayed calibration on readback. Verify the actual
+        // instrument XML separately so it cannot pass with stale parameters behind that layer.
+        let written = try InstrumentXML(String(decoding: analysisData, as: UTF8.self)).elements("image")
+        guard written.count == 1, updates.allSatisfy({ xmlField(written[0], $0.0) == $0.1 }) else {
+            throw WBError.verificationFailed("FCZ 分析图索引校验失败。")
         }
-        let updatedAnalysis = xml.replacingCharacters(in: blockRange, with: updatedBlock)
-
-        var presentation: [String: Data] = [indexEntry.path: Data(updatedAnalysis.utf8)]
-        if let infoEntry {
-            let meta = try decodeXML(infoEntry)
+        var presentation: [String: Data] = [indexEntry.path: analysisData]
+        if let infoEntry, let meta = try decodeXML(infoEntry) {
             let tag = "Open WB DERIVED - "
-            if let regex = try? NSRegularExpression(pattern: #"(<(?:name|title)>)([^<]*)"#, options: .caseInsensitive) {
-                let ns = meta as NSString
-                if let match = regex.firstMatch(in: meta, range: NSRange(location: 0, length: ns.length)) {
-                    let prefixTag = ns.substring(with: match.range(at: 1))
-                    let text = ns.substring(with: match.range(at: 2))
-                    if !text.hasPrefix(tag) {
-                        let labelled = ns.replacingCharacters(in: match.range, with: "\(prefixTag)\(tag)\(text)")
-                        presentation[infoEntry.path] = Data(labelled.utf8)
-                    }
-                }
+            let labels = try meta.elements("name") + meta.elements("title")
+            if let label = labels.first, let text = label.stringValue, !text.hasPrefix(tag),
+               !(label.children ?? []).contains(where: { $0 is XMLElement }) {
+                label.stringValue = tag + text
+                presentation[infoEntry.path] = meta.document.xmlData
             }
         }
 
@@ -504,7 +561,7 @@ enum FCZCodec {
             }
             let lower = file.name.lowercased()
             let isFull = lower.range(of: #"^(?:fce_(?:.*_)?\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}|display(?:[ _.-].*)?)\.png$"#, options: .regularExpression) != nil
-            let isPrev = lower.range(of: #"^preview(?:[_-]\d+)?\.png$"#, options: .regularExpression) != nil
+            let isPrev = isPreviewPNG(lower)
             if !isFull && !isPrev { continue }
             let dw = Int(file.bytes.readUInt32BE(at: 16))
             let dh = Int(file.bytes.readUInt32BE(at: 20))
@@ -521,7 +578,7 @@ enum FCZCodec {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let provenance: [String: Any] = [
-            "software": "Open WB 2.0",
+            "software": "Open WB \(WBAppVersion.current)",
             "status": "DERIVED",
             "createdAt": iso.string(from: Date()),
             "sourceName": container.name,

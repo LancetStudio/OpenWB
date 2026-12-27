@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 enum WBToolMode: String, CaseIterable, Identifiable {
     case browse = "浏览"
+    case rotate = "旋转"
     case lane = "泳道"
     case marker = "Marker"
 
@@ -13,6 +14,7 @@ enum WBToolMode: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .browse: return "hand.draw"
+        case .rotate: return "crop.rotate"
         case .lane: return "rectangle.split.3x1"
         case .marker: return "ruler"
         }
@@ -21,6 +23,7 @@ enum WBToolMode: String, CaseIterable, Identifiable {
     var hint: String {
         switch self {
         case .browse: return "拖动平移 · 滚轮或双指缩放"
+        case .rotate: return "画布任意处拖动或双指自由旋转 · ⇧ 每 15° 吸附 · ←/→ 微调 0.1°"
         case .lane: return "横向拖动画泳道 · 拖动边线可微调 · ⌘⌫ 删除选中泳道"
         case .marker: return "拖动对齐 Marker · 方向键微调（⇧ 10 px）"
         }
@@ -46,10 +49,18 @@ final class AppState: ObservableObject {
     @Published var activeFrameID: UUID? = nil {
         didSet {
             if activeFrameID != oldValue {
+                cancelRotationSession(rerender: false)
+                if activeTool == .marker && activeFrame?.marker == nil {
+                    activeTool = .browse
+                }
                 selectedLaneID = nil
                 isComparingOriginal = false
                 hoverReadout = nil
                 activeCGImage = nil
+                activeImageSignature = nil
+                activeUnrotatedCGImage = nil
+                activeUnrotatedSignature = nil
+                activeBorderFillByte = 255
                 activeMarkerCGImage = nil
                 resetViewportToFit()
                 scheduleRender(debounceMs: 0)
@@ -66,12 +77,17 @@ final class AppState: ObservableObject {
     @Published var isComparingOriginal: Bool = false {
         didSet {
             if isComparingOriginal != oldValue {
+                if isComparingOriginal {
+                    cancelRotationSession(rerender: false)
+                }
                 scheduleRender(debounceMs: 0)
             }
         }
     }
+    @Published var isAdjustingRotation: Bool = false
 
     // Viewport
+    var viewportSize: CGSize = .zero
     @Published var zoomScale: CGFloat = 1.0
     @Published var panOffset: CGSize = .zero
     @Published var isFitting: Bool = true
@@ -79,13 +95,36 @@ final class AppState: ObservableObject {
 
     // Rendered images
     @Published var activeCGImage: CGImage? = nil
+    @Published var activeImageSignature: String? = nil
+    @Published var activeUnrotatedCGImage: CGImage? = nil
+    @Published var activeUnrotatedSignature: String? = nil
+    @Published var activeBorderFillByte: UInt8 = 255
     @Published var activeMarkerCGImage: CGImage? = nil
     @Published var thumbnails: [UUID: CGImage] = [:]
+
+    var activeBorderFillColor: Color {
+        let v = CGFloat(activeBorderFillByte) / 255.0
+        if let cs = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2),
+           let cg = CGColor(colorSpace: cs, components: [v, 1.0]) {
+            return Color(cgColor: cg)
+        }
+        return Color(white: Double(v))
+    }
+
+    func frameDisplayKey(for frame: WBFrame) -> String {
+        "\(frame.id.uuidString):\(frame.displaySignature)"
+    }
+
+    func frameUnrotatedKey(for frame: WBFrame) -> String {
+        "\(frame.id.uuidString):\(frame.unrotatedDisplaySignature)"
+    }
 
     // Activity & sheets
     @Published var isBusy: Bool = false {
         didSet {
-            if !isBusy && !pendingOpenURLs.isEmpty {
+            if isBusy {
+                cancelRotationSession(rerender: false)
+            } else if !pendingOpenURLs.isEmpty {
                 Task { @MainActor in
                     guard !self.isBusy, !self.pendingOpenURLs.isEmpty else { return }
                     let next = self.pendingOpenURLs
@@ -104,8 +143,11 @@ final class AppState: ObservableObject {
     // Project persistence & protected source file guard (never overwrite opened originals or legacy projects)
     @Published var currentProjectURL: URL? = nil
     @Published var mustSaveAsNewProject: Bool = false
-    private var protectedSourcePaths: Set<String> = []
-    private var protectedFileResourceIDs: Set<Data> = []
+    private enum SourceKey: Hashable, Sendable {
+        case path(String)
+        case fileID(Data)
+    }
+    private var protectedSources: Set<SourceKey> = []
 
     // Optional user-authorized Copy Folder (App Sandbox security-scoped bookmark)
     @Published var copyFolderPathDisplay: String? = nil
@@ -117,7 +159,10 @@ final class AppState: ObservableObject {
     private var renderGeneration = 0
     private var markerGeneration = 0
     private var pendingOpenURLs: [URL] = []
-    private var sliderUndoActive = false
+    private var savedFrameIDs: [UUID]?
+    private var isEditingContinuously = false
+    private var continuousStateID: Int?
+    private var rotationSessionToken: Int = 0
     private var bannerClearTask: Task<Void, Never>?
 
     #if OPENWB_APPSTORE
@@ -166,7 +211,12 @@ final class AppState: ObservableObject {
     }
 
     var hasDirtyFrames: Bool {
-        frames.contains(where: \.isDirty)
+        frames.contains(where: \.isDirty) || projectContentsChanged
+    }
+
+    private var projectContentsChanged: Bool {
+        guard let savedFrameIDs else { return false }
+        return savedFrameIDs != frames.map(\.id)
     }
 
     var canUndo: Bool {
@@ -204,27 +254,25 @@ final class AppState: ObservableObject {
     }
 
     func zoomIn() {
-        isFitting = false
-        zoomScale = min(24.0, zoomScale * 1.25)
+        zoomFromCenter(factor: 1.25)
     }
 
     func zoomOut() {
-        isFitting = false
-        zoomScale = max(0.05, zoomScale * 0.8)
+        zoomFromCenter(factor: 0.8)
+    }
+
+    private func zoomFromCenter(factor: CGFloat) {
+        guard viewportSize.width > 0, viewportSize.height > 0 else { return }
+        let center = CGPoint(x: viewportSize.width / 2, y: viewportSize.height / 2)
+        zoomAround(factor: factor, anchor: center, viewportSize: viewportSize)
     }
 
     func zoomAround(factor: CGFloat, anchor: CGPoint, viewportSize: CGSize) {
         guard let frame = activeFrame else { return }
         let oldScale = effectiveDisplayScale(frame: frame, viewport: viewportSize)
-        let newZoom: CGFloat
-        if isFitting {
-            // Convert current fitted display into explicit zoom scale first
-            let fitRatio = fitScale(frame: frame, viewport: viewportSize)
-            newZoom = min(24.0, max(0.05, fitRatio * factor))
-        } else {
-            newZoom = min(24.0, max(0.05, zoomScale * factor))
-        }
-        let ratio = newZoom / max(0.0001, oldScale)
+        let minimum = min(0.01, fitScale(frame: frame, viewport: viewportSize) / 2)
+        let newZoom = min(24.0, max(minimum, oldScale * factor))
+        let ratio = newZoom / oldScale
         let cx = viewportSize.width / 2
         let cy = viewportSize.height / 2
         panOffset = CGSize(
@@ -235,14 +283,16 @@ final class AppState: ObservableObject {
         isFitting = false
     }
 
-    func fitScale(frame: WBFrame, viewport: CGSize) -> CGFloat {
+    func fitScale(frame: WBFrame, viewport: CGSize, original: Bool = false) -> CGFloat {
         let usableW = max(1, viewport.width - 40)
         let usableH = max(1, viewport.height - 40)
-        return max(0.01, min(usableW / CGFloat(frame.width), usableH / CGFloat(frame.height), 8.0))
+        let w = original ? frame.width : frame.displayWidth
+        let h = original ? frame.height : frame.displayHeight
+        return min(usableW / CGFloat(w), usableH / CGFloat(h), 8.0)
     }
 
-    func effectiveDisplayScale(frame: WBFrame, viewport: CGSize) -> CGFloat {
-        isFitting ? fitScale(frame: frame, viewport: viewport) : zoomScale
+    func effectiveDisplayScale(frame: WBFrame, viewport: CGSize, original: Bool = false) -> CGFloat {
+        isFitting ? fitScale(frame: frame, viewport: viewport, original: original) : zoomScale
     }
 
     // MARK: - Undo / Redo & Mutations
@@ -258,27 +308,27 @@ final class AppState: ObservableObject {
         }
     }
 
-    func beginSliderEdit() {
-        guard canWork, !sliderUndoActive, let idx = activeIndex else { return }
-        sliderUndoActive = true
-        recordUndo(at: idx)
+    func beginContinuousEdit() {
+        guard canWork, activeIndex != nil else { return }
+        isEditingContinuously = true
+        continuousStateID = nil
     }
 
-    func endSliderEdit() {
-        sliderUndoActive = false
+    func endContinuousEdit() {
+        isEditingContinuously = false
+        continuousStateID = nil
     }
 
-    func commitPreDragSnapshot(_ before: WBUndoSnapshot) {
+    func mutateActive(continuous: Bool = false, rerender: Bool = false, _ body: (inout WBFrame) -> Void) {
         guard canWork, let idx = activeIndex else { return }
-        recordUndo(at: idx, before: before)
-    }
-
-    func mutateActive(recordHistory: Bool = true, rerender: Bool = false, _ body: (inout WBFrame) -> Void) {
-        guard canWork, let idx = activeIndex else { return }
-        if recordHistory && !sliderUndoActive {
-            recordUndo(at: idx)
-        }
+        let before = frames[idx].snapshot()
         body(&frames[idx])
+        guard frames[idx].snapshot() != before else { return }
+        let grouped = continuous && isEditingContinuously
+        if !grouped || continuousStateID != before.stateID {
+            recordUndo(at: idx, before: before)
+            continuousStateID = grouped ? frames[idx].stateID : nil
+        }
         if rerender {
             scheduleRender(debounceMs: 12)
         }
@@ -286,22 +336,23 @@ final class AppState: ObservableObject {
 
     func undo() {
         guard canWork, let idx = activeIndex, let prev = frames[idx].past.popLast() else { return }
-        sliderUndoActive = false
         frames[idx].future.append(frames[idx].snapshot())
-        frames[idx].restore(prev)
-        selectedLaneID = nil
-        if frames[idx].marker == nil && activeTool == .marker {
-            activeTool = .browse
-        }
-        scheduleRender(debounceMs: 0)
-        scheduleMarkerRender()
+        restoreSnapshot(prev, at: idx)
     }
 
     func redo() {
         guard canWork, let idx = activeIndex, let next = frames[idx].future.popLast() else { return }
-        sliderUndoActive = false
         frames[idx].past.append(frames[idx].snapshot())
-        frames[idx].restore(next)
+        restoreSnapshot(next, at: idx)
+    }
+
+    private func restoreSnapshot(_ snapshot: WBUndoSnapshot, at idx: Int) {
+        cancelRotationSession(rerender: false)
+        let previousDisplay = frames[idx].displaySignature
+        frames[idx].restore(snapshot)
+        if frames[idx].displaySignature != previousDisplay {
+            refreshThumbnail(for: frames[idx])
+        }
         selectedLaneID = nil
         if frames[idx].marker == nil && activeTool == .marker {
             activeTool = .browse
@@ -330,13 +381,17 @@ final class AppState: ObservableObject {
         let initD = frames[idx].initialDisplay
         let f = frames[idx]
         guard f.lo != initD.lo || f.hi != initD.hi || f.displayInverted != initD.inv ||
-                f.midtone != initD.midtone || f.useCalibration != initD.useCalibration else { return }
+                f.midtone != initD.midtone || f.useCalibration != initD.useCalibration || f.isRotated else { return }
+        cancelRotationSession(rerender: false)
         recordUndo(at: idx)
+        let oldSize = frames[idx].displaySize
         frames[idx].lo = initD.lo
         frames[idx].hi = initD.hi
         frames[idx].displayInverted = initD.inv
         frames[idx].midtone = initD.midtone
         frames[idx].useCalibration = initD.useCalibration
+        frames[idx].rotationDegrees = 0.0
+        reconcileGeometry(at: idx, fallbackSize: oldSize)
         scheduleRender(debounceMs: 0)
         refreshThumbnail(for: frames[idx])
         showBanner("已恢复导入时的默认显示参数")
@@ -344,10 +399,147 @@ final class AppState: ObservableObject {
 
     func toggleInvert() {
         guard canWork else { return }
-        mutateActive(recordHistory: true, rerender: true) { f in
+        mutateActive(rerender: true) { f in
             f.displayInverted.toggle()
         }
         if let f = activeFrame { refreshThumbnail(for: f) }
+    }
+
+    // MARK: - Non-Destructive Free Rotation (360° Continuous + Lossless 90° Multiples)
+
+    func isActiveRotationSession(_ token: Int) -> Bool {
+        isAdjustingRotation && token == rotationSessionToken
+    }
+
+    @discardableResult
+    func beginRotationDrag() -> Int {
+        guard canWork, activeFrame != nil else { return 0 }
+        rotationSessionToken &+= 1
+        let token = rotationSessionToken
+        isAdjustingRotation = true
+        if !isEditingContinuously {
+            beginContinuousEdit()
+        }
+        return token
+    }
+
+    func endRotationDrag(sessionToken: Int? = nil) {
+        if let token = sessionToken, token != rotationSessionToken {
+            return
+        }
+        let wasAdjusting = isAdjustingRotation
+        rotationSessionToken &+= 1
+        isAdjustingRotation = false
+        endContinuousEdit()
+        if wasAdjusting, let f = activeFrame {
+            scheduleRender(debounceMs: 0)
+            refreshThumbnail(for: f)
+        }
+    }
+
+    func cancelRotationSession(rerender: Bool = true) {
+        let wasAdjusting = isAdjustingRotation
+        rotationSessionToken &+= 1
+        isAdjustingRotation = false
+        endContinuousEdit()
+        if wasAdjusting && rerender, let f = activeFrame {
+            scheduleRender(debounceMs: 0)
+            refreshThumbnail(for: f)
+        }
+    }
+
+    private func projectGeometry(for f: inout WBFrame, fallbackSize: (width: Int, height: Int)) {
+        let newSize = f.displaySize
+        if var m = f.marker {
+            let anchor = f.markerAnchor ?? WBMarkerAnchor(width: fallbackSize.width, height: fallbackSize.height, x: m.x, y: m.y)
+            if f.markerAnchor == nil { f.markerAnchor = anchor }
+            let dx = Double(newSize.width - anchor.width) / 2.0
+            let dy = Double(newSize.height - anchor.height) / 2.0
+            m.x = min(1e7, max(-1e7, anchor.x + dx))
+            m.y = min(1e7, max(-1e7, anchor.y + dy))
+            f.marker = m
+        }
+        if let anchor = f.laneAnchor {
+            f.lanes = WBDisplayEngine.projectLanes(anchor.lanes, fromWidth: anchor.width, toWidth: newSize.width)
+        } else if !f.lanes.isEmpty {
+            let anchor = WBLaneAnchor(width: fallbackSize.width, lanes: f.lanes)
+            f.laneAnchor = anchor
+            f.lanes = WBDisplayEngine.projectLanes(anchor.lanes, fromWidth: anchor.width, toWidth: newSize.width)
+        }
+    }
+
+    private func reconcileGeometry(at idx: Int, fallbackSize: (width: Int, height: Int)) {
+        projectGeometry(for: &frames[idx], fallbackSize: fallbackSize)
+        if let sel = selectedLaneID, !frames[idx].lanes.contains(where: { $0.id == sel }) {
+            selectedLaneID = nil
+        }
+    }
+
+    private func applyRotation(degrees: Double, continuous: Bool, sessionToken: Int? = nil) {
+        guard canWork, let idx = activeIndex else { return }
+        if continuous, let token = sessionToken, !isActiveRotationSession(token) {
+            return
+        }
+        let nextDeg = WBDisplayEngine.normalizeRotation(degrees)
+        guard frames[idx].rotationDegrees != nextDeg else { return }
+        guard WBDisplayEngine.validatedRotatedSize(
+            width: frames[idx].width,
+            height: frames[idx].height,
+            rotationDegrees: nextDeg
+        ) != nil else {
+            showBanner("该图像旋转至此角度时尺寸超过上限，已保留原角度（仍支持 90° 无损转向）")
+            return
+        }
+        let canSkipLiveCPU = continuous && isAdjustingRotation &&
+            activeUnrotatedCGImage != nil &&
+            activeUnrotatedSignature == frameUnrotatedKey(for: frames[idx])
+        mutateActive(continuous: continuous, rerender: !canSkipLiveCPU) { f in
+            let prevSize = f.displaySize
+            if f.laneAnchor == nil && !f.lanes.isEmpty {
+                f.laneAnchor = WBLaneAnchor(width: prevSize.width, lanes: f.lanes)
+            }
+            if f.markerAnchor == nil, let m = f.marker {
+                f.markerAnchor = WBMarkerAnchor(width: prevSize.width, height: prevSize.height, x: m.x, y: m.y)
+            }
+            f.rotationDegrees = nextDeg
+            projectGeometry(for: &f, fallbackSize: prevSize)
+        }
+        if let sel = selectedLaneID, let cur = activeFrame, !cur.lanes.contains(where: { $0.id == sel }) {
+            selectedLaneID = nil
+        }
+        if !continuous, let f = activeFrame {
+            scheduleRender(debounceMs: 0)
+            refreshThumbnail(for: f)
+        }
+    }
+
+    func setRotation(_ degrees: Double, continuous: Bool, sessionToken: Int? = nil) {
+        applyRotation(degrees: degrees, continuous: continuous, sessionToken: sessionToken)
+    }
+
+    func rotateBy(_ deltaDegrees: Double) {
+        guard let f = activeFrame else { return }
+        cancelRotationSession(rerender: false)
+        var next = WBDisplayEngine.normalizeRotation(f.rotationDegrees + deltaDegrees)
+        if next == -180.0 { next = 180.0 }
+        applyRotation(degrees: next, continuous: false)
+    }
+
+    func rotateLeft90() {
+        rotateBy(-90.0)
+    }
+
+    func rotateRight90() {
+        rotateBy(90.0)
+    }
+
+    func rotate180() {
+        rotateBy(180.0)
+    }
+
+    func resetRotation() {
+        cancelRotationSession(rerender: false)
+        applyRotation(degrees: 0.0, continuous: false)
     }
 
     // MARK: - Marker Controls
@@ -359,7 +551,7 @@ final class AppState: ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = Self.supportedImageContentTypes
+        panel.allowedContentTypes = Self.markerContentTypes
         if panel.runModal() == .OK, let url = panel.url {
             importMarker(from: url)
         }
@@ -369,16 +561,16 @@ final class AppState: ObservableObject {
         guard canWork, let targetID = activeFrame?.id, let targetFrame = activeFrame else { return }
         isBusy = true
         busyLabel = "正在读取 Marker \(url.lastPathComponent)…"
-        let tw = targetFrame.width
-        let th = targetFrame.height
-        let budget = max(16 * 1024 * 1024, WBFileLoader.maxSharedDecodedBytes - frames.reduce(0) { $0 + $1.pixelBytes })
+        let tw = targetFrame.displayWidth
+        let th = targetFrame.displayHeight
+        let budget = max(0, WBFileLoader.maxSharedDecodedBytes - WBFileLoader.workspaceBytes(frames))
 
         Task.detached(priority: .userInitiated) {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                   size > WBFileLoader.maxSingleFileBytes {
+                let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .fileResourceIdentifierKey])
+                if let size = rv?.fileSize, size > WBFileLoader.maxSingleFileBytes {
                     throw WBError.limitExceeded("Marker 文件超过 384 MiB 上限。")
                 }
                 let data = try Data(contentsOf: url)
@@ -394,12 +586,15 @@ final class AppState: ObservableObject {
                 }
                 let marker = WBFileLoader.makeMarker(from: first, targetWidth: tw, targetHeight: th)
                 let multiple = res.frames.count > 1
+                let keys = Self.sourceKeys(for: url, values: rv)
                 await MainActor.run {
                     self.isBusy = false
                     self.busyLabel = ""
                     guard self.canWork, let idx = self.frames.firstIndex(where: { $0.id == targetID }) else { return }
+                    self.protectedSources.formUnion(keys)
                     self.recordUndo(at: idx)
                     self.frames[idx].marker = marker
+                    self.frames[idx].markerAnchor = nil
                     self.activeTool = .marker
                     self.scheduleMarkerRender()
                     if multiple {
@@ -419,21 +614,23 @@ final class AppState: ObservableObject {
     }
 
     func centerMarker() {
-        mutateActive(recordHistory: true) { f in
+        mutateActive { f in
             guard var m = f.marker else { return }
-            let scale = Double(f.height) / Double(max(1, m.height))
-            m.scale = scale
-            m.x = (Double(f.width) - Double(m.width) * scale) / 2.0
-            m.y = 0
+            let placement = WBMarker.centered(width: m.width, height: m.height, inWidth: f.displayWidth, inHeight: f.displayHeight)
+            m.scale = placement.scale
+            m.x = placement.x
+            m.y = placement.y
             m.alpha = 60
             m.show = true
             f.marker = m
+            f.markerAnchor = nil
         }
     }
 
     func removeMarker() {
-        mutateActive(recordHistory: true) { f in
+        mutateActive { f in
             f.marker = nil
+            f.markerAnchor = nil
         }
         activeMarkerCGImage = nil
         if activeTool == .marker { activeTool = .browse }
@@ -441,12 +638,13 @@ final class AppState: ObservableObject {
 
     func nudgeMarker(dx: Double, dy: Double) {
         guard activeFrame?.marker != nil else { return }
-        mutateActive(recordHistory: true) { f in
+        mutateActive { f in
             guard var m = f.marker else { return }
             m.x = min(1e7, max(-1e7, m.x + dx))
             m.y = min(1e7, max(-1e7, m.y + dy))
             m.show = true
             f.marker = m
+            f.markerAnchor = nil
         }
     }
 
@@ -459,13 +657,14 @@ final class AppState: ObservableObject {
             showBanner("每张图像最多添加 1024 个泳道")
             return
         }
-        let lo = min(Double(f.width), max(0, min(x0, x1).rounded()))
-        let hi = min(Double(f.width), max(0, max(x0, x1).rounded()))
+        let lo = min(Double(f.displayWidth), max(0, min(x0, x1).rounded()))
+        let hi = min(Double(f.displayWidth), max(0, max(x0, x1).rounded()))
         guard hi - lo >= 2 else { return }
         recordUndo(at: idx)
         let lane = WBLane(x: lo, end: hi)
         frames[idx].lanes.append(lane)
         frames[idx].lanes.sort { $0.x < $1.x }
+        frames[idx].laneAnchor = nil
         selectedLaneID = lane.id
         showLaneBoxes = true
     }
@@ -480,24 +679,31 @@ final class AppState: ObservableObject {
         guard frames[idx].lanes.contains(where: { $0.id == id }) else { return }
         recordUndo(at: idx)
         frames[idx].lanes.removeAll { $0.id == id }
+        if let anchor = frames[idx].laneAnchor {
+            let remaining = anchor.lanes.filter { $0.id != id }
+            frames[idx].laneAnchor = remaining.isEmpty ? nil : WBLaneAnchor(width: anchor.width, lanes: remaining)
+        }
         if selectedLaneID == id { selectedLaneID = nil }
     }
 
     func clearLanes() {
-        guard canWork, let idx = activeIndex, !frames[idx].lanes.isEmpty else { return }
+        guard canWork, let idx = activeIndex,
+              !frames[idx].lanes.isEmpty || frames[idx].laneAnchor != nil else { return }
         recordUndo(at: idx)
         frames[idx].lanes.removeAll()
+        frames[idx].laneAnchor = nil
         selectedLaneID = nil
     }
 
     // MARK: - Opening Files & Projects
 
+    static var markerContentTypes: [UTType] {
+        [.tiff, .png, .jpeg, .bmp, .webP] +
+            ["fcz", "scn", "mscn", "1sc", "clx"].compactMap { UTType(filenameExtension: $0) }
+    }
+
     static var supportedImageContentTypes: [UTType] {
-        var types: [UTType] = [.tiff, .png, .jpeg, .bmp, .webP, .zip]
-        for ext in ["fcz", "scn", "mscn", "1sc", "clx", "openwb", "magicwb"] {
-            if let t = UTType(filenameExtension: ext) { types.append(t) }
-        }
-        return types
+        markerContentTypes + [.zip] + ["openwb", "magicwb"].compactMap { UTType(filenameExtension: $0) }
     }
 
     func presentOpenImagePanel() {
@@ -547,17 +753,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        // Account for raw pixels + unique embedded containers + undo markers in memory budget
-        var uniqueContainers = Set<UUID>()
-        var currentBytes = frames.reduce(0) { $0 + $1.pixelBytes }
-        for f in frames {
-            if let c = f.container, uniqueContainers.insert(c.id).inserted {
-                currentBytes += c.bytes.count
-            }
-            for snap in f.past {
-                if let m = snap.marker { currentBytes += m.rawPixels.count * 2 }
-            }
-        }
+        let currentBytes = WBFileLoader.workspaceBytes(frames)
         let currentCount = frames.count
         let hadExistingFrames = !frames.isEmpty
         isBusy = true
@@ -570,10 +766,9 @@ final class AppState: ObservableObject {
             var remainingBudget = max(0, WBFileLoader.maxSharedDecodedBytes - currentBytes)
             var mustSaveNew = false
             var openedProjectURL: URL?
-            var projectCountOpened = 0
+            var openedFiles = 0
             var hasCLX = false
-            var newProtectedPaths: [String] = []
-            var newProtectedIDs: [Data] = []
+            var newProtectedSources = Set<SourceKey>()
 
             for url in urls {
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -596,28 +791,19 @@ final class AppState: ObservableObject {
                     if currentCount + loadedFrames.count + res.frames.count > WBFileLoader.maxWorkspaceFrames {
                         throw WBError.limitExceeded("工作区最多同时容纳 512 张图像。")
                     }
-                    let used = res.frames.reduce(0) { $0 + $1.pixelBytes }
-                    remainingBudget = max(0, remainingBudget - used)
+                    let used = WBFileLoader.workspaceBytes(res.frames)
+                    guard used <= remainingBudget else {
+                        throw WBError.limitExceeded("工作区内存预算已满，请分批导入。")
+                    }
+                    remainingBudget -= used
                     loadedFrames.append(contentsOf: res.frames)
                     allWarnings.append(contentsOf: res.warnings)
                     if res.mustSaveAsNewProject || ext == "magicwb" { mustSaveNew = true }
                     if res.isExperimentalCLX { hasCLX = true }
 
-                    // Protect every non-project source file, every ZIP, and every legacy project from overwrite
-                    let stdPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-                    let ridData: Data? = (rv?.fileResourceIdentifier).flatMap {
-                        try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
-                    }
-                    if !isProject || res.mustSaveAsNewProject || ext == "magicwb" {
-                        newProtectedPaths.append(stdPath)
-                        if let ridData { newProtectedIDs.append(ridData) }
-                    }
-                    if isProject {
-                        projectCountOpened += 1
-                        if !res.mustSaveAsNewProject && ext == "openwb" {
-                            openedProjectURL = url
-                        }
-                    }
+                    openedFiles += 1
+                    newProtectedSources.formUnion(Self.sourceKeys(for: url, values: rv))
+                    if isProject { openedProjectURL = url }
                 } catch {
                     errors.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
@@ -635,29 +821,35 @@ final class AppState: ObservableObject {
                 self.busyLabel = ""
                 guard self.canWork else { return }
 
-                for p in newProtectedPaths { self.protectedSourcePaths.insert(p) }
-                for id in newProtectedIDs { self.protectedFileResourceIDs.insert(id) }
+                self.protectedSources.formUnion(newProtectedSources)
 
                 if !loadedFrames.isEmpty {
                     self.frames.append(contentsOf: loadedFrames)
                     for (id, cg) in thumbs { self.thumbnails[id] = cg }
-                    // Mixing two projects or loading legacy edits forces Save As so neither project is clobbered
-                    if mustSaveNew || projectCountOpened > 1 || (projectCountOpened > 0 && (hadExistingFrames || self.currentProjectURL != nil)) {
+                    // Adding files to an existing project and opening a mixed batch both require Save As.
+                    let mixedProject = self.currentProjectURL != nil ||
+                        (openedProjectURL != nil && (openedFiles > 1 || hadExistingFrames))
+                    if mixedProject || mustSaveNew {
                         self.mustSaveAsNewProject = true
                         self.currentProjectURL = nil
-                    } else if let openedProjectURL, self.currentProjectURL == nil {
+                    } else if let openedProjectURL {
                         self.currentProjectURL = openedProjectURL
                     }
+                    if openedProjectURL != nil, self.savedFrameIDs == nil {
+                        self.savedFrameIDs = mixedProject ? [] : loadedFrames.map(\.id)
+                    }
                     self.activeFrameID = loadedFrames[0].id
-                    self.scheduleRender(debounceMs: 0)
-                    self.scheduleMarkerRender()
 
-                    if !allWarnings.isEmpty {
-                        self.errorMessage = allWarnings.joined(separator: "\n")
-                    } else if loadedFrames.contains(where: \.isDerived) {
+                    let hasDerived = loadedFrames.contains(where: \.isDerived)
+                    if hasCLX {
+                        let note = "CLX 为试验性读取，请与仪器软件核对尺寸和灰度。"
+                        if !allWarnings.isEmpty || !errors.isEmpty {
+                            allWarnings.append(note)
+                        } else {
+                            self.showBanner(hasDerived ? "含派生副本。\(note)" : note)
+                        }
+                    } else if hasDerived {
                         self.showBanner("已打开派生副本，图像包含转换或处理记录。")
-                    } else if hasCLX {
-                        self.showBanner("CLX 为试验性读取，请与仪器软件核对尺寸和灰度。")
                     } else if loadedFrames.count > 1 {
                         self.showBanner("已导入 \(loadedFrames.count) 个图像通道")
                     }
@@ -665,31 +857,37 @@ final class AppState: ObservableObject {
 
                 if !errors.isEmpty {
                     let prefix = loadedFrames.isEmpty ? "" : "部分文件未能打开：\n"
-                    self.errorMessage = prefix + errors.prefix(5).joined(separator: "\n")
+                    allWarnings.append(prefix + errors.prefix(5).joined(separator: "\n"))
+                }
+                if !allWarnings.isEmpty {
+                    self.errorMessage = allWarnings.joined(separator: "\n")
                 }
             }
         }
     }
 
-    private func isProtectedDestination(_ url: URL) -> Bool {
-        let stdPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-        if protectedSourcePaths.contains(stdPath) { return true }
-        if let rv = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]),
-           let rid = rv.fileResourceIdentifier,
-           let data = try? NSKeyedArchiver.archivedData(withRootObject: rid, requiringSecureCoding: true),
-           protectedFileResourceIDs.contains(data) {
-            return true
+    private nonisolated static func sourceKeys(for url: URL, values: URLResourceValues?) -> Set<SourceKey> {
+        var keys: Set<SourceKey> = [.path(url.resolvingSymlinksInPath().standardizedFileURL.path)]
+        if let rid = values?.fileResourceIdentifier,
+           let data = try? NSKeyedArchiver.archivedData(withRootObject: rid, requiringSecureCoding: true) {
+            keys.insert(.fileID(data))
         }
-        return false
+        return keys
+    }
+
+    private func isProtectedDestination(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey])
+        return !protectedSources.isDisjoint(with: Self.sourceKeys(for: url, values: values))
     }
 
     /// Prompts user before discarding unsaved edits. Returns `true` if caller may proceed.
     func confirmDiscardIfNeeded(for targets: [WBFrame], actionLabel: String) -> Bool {
-        guard targets.contains(where: \.isDirty) else { return true }
+        let discardingProjectChanges = targets.count == frames.count && projectContentsChanged
+        guard discardingProjectChanges || targets.contains(where: \.isDirty) else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "当前有尚未保存的更改"
-        alert.informativeText = "\(actionLabel)将放弃未保存的色阶、Marker 或泳道标注。"
+        alert.informativeText = "\(actionLabel)将放弃未保存的项目图像变更、色阶、Marker 或泳道标注。"
         alert.addButton(withTitle: "保存项目…")
         alert.addButton(withTitle: "不保存并继续")
         alert.addButton(withTitle: "取消")
@@ -723,16 +921,21 @@ final class AppState: ObservableObject {
         markerRenderTask?.cancel()
         frames.removeAll()
         thumbnails.removeAll()
+        cancelRotationSession(rerender: false)
         activeFrameID = nil
         activeCGImage = nil
+        activeImageSignature = nil
+        activeUnrotatedCGImage = nil
+        activeUnrotatedSignature = nil
+        activeBorderFillByte = 255
         activeMarkerCGImage = nil
         selectedLaneID = nil
         isComparingOriginal = false
         hoverReadout = nil
         currentProjectURL = nil
+        savedFrameIDs = nil
         mustSaveAsNewProject = false
-        protectedSourcePaths.removeAll()
-        protectedFileResourceIDs.removeAll()
+        protectedSources.removeAll()
         activeTool = .browse
         resetViewportToFit()
     }
@@ -743,6 +946,9 @@ final class AppState: ObservableObject {
         renderTask?.cancel()
         guard let frame = activeFrame else {
             activeCGImage = nil
+            activeImageSignature = nil
+            activeUnrotatedCGImage = nil
+            activeUnrotatedSignature = nil
             return
         }
         renderGeneration += 1
@@ -750,15 +956,33 @@ final class AppState: ObservableObject {
         let targetID = frame.id
         let comparing = isComparingOriginal
         let snapshotFrame = frame
+        let expectedSig = comparing ? "original:\(targetID.uuidString)" : frameDisplayKey(for: frame)
+        let expectedUnrotatedSig = frameUnrotatedKey(for: frame)
+        let needUnrotated = !comparing && (activeUnrotatedSignature != expectedUnrotatedSig || activeUnrotatedCGImage == nil)
         renderTask = Task.detached(priority: .userInitiated) {
             if debounceMs > 0 {
                 try? await Task.sleep(for: .milliseconds(debounceMs))
             }
             if Task.isCancelled { return }
-            let cg = WBDisplayEngine.renderFrame(snapshotFrame, original: comparing)
-            await MainActor.run {
-                guard gen == self.renderGeneration, self.activeFrame?.id == targetID else { return }
-                self.activeCGImage = cg
+            if comparing {
+                let cg = WBDisplayEngine.renderFrame(snapshotFrame, original: true)
+                await MainActor.run {
+                    guard gen == self.renderGeneration, self.activeFrame?.id == targetID else { return }
+                    self.activeCGImage = cg
+                    self.activeImageSignature = expectedSig
+                }
+            } else {
+                let bundle = WBDisplayEngine.renderFramePreviewBundle(snapshotFrame, includeUnrotated: needUnrotated)
+                await MainActor.run {
+                    guard gen == self.renderGeneration, self.activeFrame?.id == targetID else { return }
+                    self.activeCGImage = bundle.image
+                    self.activeImageSignature = expectedSig
+                    self.activeBorderFillByte = bundle.borderFillByte
+                    if let base = bundle.unrotated {
+                        self.activeUnrotatedCGImage = base
+                        self.activeUnrotatedSignature = expectedUnrotatedSig
+                    }
+                }
             }
         }
     }
@@ -1003,13 +1227,15 @@ final class AppState: ObservableObject {
                 panel.allowedContentTypes = [projType]
             }
             guard panel.runModal() == .OK, let chosen = panel.url else { return }
-            if isProtectedDestination(chosen) {
-                errorMessage = "禁止覆盖原始文件或包含旧版笔刷/绘图的项目，请另选新文件名保存。"
+            if chosen != currentProjectURL && isProtectedDestination(chosen) {
+                errorMessage = "禁止覆盖已导入的原件或来源项目，请另选新文件名保存。"
                 return
             }
             targetURL = chosen
         }
 
+        // The next slider or drag update must not share the revision being written.
+        continuousStateID = nil
         let snapshotFrames = frames
         let savedIDs = Dictionary(uniqueKeysWithValues: snapshotFrames.map { ($0.id, $0.stateID) })
         isBusy = true
@@ -1030,10 +1256,14 @@ final class AppState: ObservableObject {
                 let scoped = targetURL.startAccessingSecurityScopedResource()
                 defer { if scoped { targetURL.stopAccessingSecurityScopedResource() } }
                 try data.write(to: targetURL, options: .atomic)
+                let values = try? targetURL.resourceValues(forKeys: [.fileResourceIdentifierKey])
+                let savedKeys = Self.sourceKeys(for: targetURL, values: values)
                 await MainActor.run {
                     self.isBusy = false
                     self.busyLabel = ""
                     self.currentProjectURL = targetURL
+                    self.protectedSources.formUnion(savedKeys)
+                    self.savedFrameIDs = snapshotFrames.map(\.id)
                     self.mustSaveAsNewProject = false
                     for i in self.frames.indices {
                         if let sid = savedIDs[self.frames[i].id] {
@@ -1065,6 +1295,27 @@ final class AppState: ObservableObject {
         showingExportSheet = true
     }
 
+    func setExportBundling(_ bundled: Bool) {
+        guard let frame = activeFrame, let zip = frame.archive else { return }
+        var options = exportOptions
+        options.bundleIntoSourceZIP = bundled
+        // Only change defaults for layers unavailable on the active frame.
+        // Keep explicit choices on layers the user could already configure.
+        if frame.marker?.show != true {
+            options.includeMarker = options.isMerge && bundled && frames.contains {
+                $0.archive?.id == zip.id && $0.marker?.show == true
+            }
+        }
+        if frame.lanes.isEmpty {
+            let includeLanes = options.isMerge && bundled && frames.contains {
+                $0.archive?.id == zip.id && !$0.lanes.isEmpty
+            }
+            options.includeLaneBoxes = includeLanes
+            options.includeLaneLabels = includeLanes
+        }
+        exportOptions = options
+    }
+
     func executeExport() {
         guard canWork, !isBusy, let frame = activeFrame else { return }
         let opts = exportOptions
@@ -1072,6 +1323,11 @@ final class AppState: ObservableObject {
         let targetFrames: [WBFrame] = zipArchive != nil
             ? frames.filter { $0.archive?.id == zipArchive?.id }
             : [frame]
+        if let zipArchive, let message = zipArchive.bundleLimitMessage(results: targetFrames.count) {
+            showingExportSheet = false
+            errorMessage = message
+            return
+        }
 
         let panel = NSSavePanel()
         panel.title = opts.isMerge ? "导出合并图" : "导出图像"
@@ -1117,6 +1373,7 @@ final class AppState: ObservableObject {
                 if let zipArchive {
                     var additions: [ZipAddition] = []
                     var totalSize = zipArchive.bytes.count
+                    var expandedSize = zipArchive.expandedBytes
                     for item in targetFrames {
                         // Re-verify Store authorization before each batch item
                         let stillAllowed = await MainActor.run { self.canWork }
@@ -1125,12 +1382,15 @@ final class AppState: ObservableObject {
                         }
                         let (name, bytes) = try WBExporter.encodeSingle(frame: item, options: opts)
                         totalSize += bytes.count
-                        guard totalSize <= 320 * 1024 * 1024 else {
+                        expandedSize += bytes.count
+                        guard bytes.count <= ZipArchive.maxEntryExpandedBytes,
+                              expandedSize <= ZipArchive.maxTotalExpandedBytes,
+                              totalSize <= 320 * 1024 * 1024 else {
                             throw WBError.limitExceeded("压缩包体积过大，请分别导出。")
                         }
                         additions.append(ZipAddition(name: name, bytes: bytes))
                     }
-                    outputBytes = try ZipArchive.bundleResults(sourceZip: zipArchive.bytes, additions: additions)
+                    outputBytes = try ZipArchive.bundleResults(sourceZip: zipArchive.bytes, additions: additions, importedSource: zipArchive)
                 } else {
                     let (_, bytes) = try WBExporter.encodeSingle(frame: frame, options: opts)
                     outputBytes = bytes

@@ -1,9 +1,11 @@
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 @main
 struct VerifyCore {
-    static func main() throws {
+    static func main() async throws {
         try testTIFFRoundTripAndVariants()
         try testPNGRoundTripAndSimulationReject()
         try testSCNAndMSCN()
@@ -12,8 +14,199 @@ struct VerifyCore {
         try testZipSecurityAndBundling()
         try testDisplayPipelineOrder()
         try testLegacyProjectsAndMergeExport()
-        print("PASS: all 8 core format, security, LUT, project, and export regression suites")
+        try testSourceClassification()
+        try testDisplayCopiesAndOrientation()
+        try testMarkerHistoryBudget()
+        try testProjectSourceNames()
+        try testFCZIndexSelection()
+        try testBakedDisplayAndHiddenMarkers()
+        try testBundleLimits()
+        try testFCZProjectIdentity()
+        try testFCZPresentationPaths()
+        try testMarkerPersistence()
+        try testAdaptiveLevelScaleAndHistogram()
+        try testNonDestructiveRotationAndExports()
+        print("PASS: all 20 core format, security, LUT, level-scale, rotation, project, and export regression suites")
+        #if VERIFY_APP_STATE
+        try await testWorkspace()
+        #endif
     }
+
+    // Include Sources/AppState.swift and -D VERIFY_APP_STATE for the headless app regression.
+    #if VERIFY_APP_STATE
+    @MainActor static func testWorkspace() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let project = folder.appendingPathComponent("test.openwb")
+        let extra = folder.appendingPathComponent("extra.png")
+        let png = try RasterCodec.writePNG(width: 2, height: 1, pixels: [100, 200], markDerived: false)
+        try png.write(to: extra)
+        let frames = try ["first.png", "second.png"].map { try WBFileLoader.load(bytes: png, fileName: $0).frames[0] }
+        try WBProjectCodec.pack(frames: frames).write(to: project)
+        let state = AppState()
+        func idle() async throws {
+            while state.isBusy { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(state.errorMessage == nil)
+        }
+        state.openURLs([project])
+        try await idle()
+        precondition(!state.hasDirtyFrames)
+        state.removeFrame(state.frames[1].id)
+        precondition(state.hasDirtyFrames && state.currentProjectURL == project && !state.mustSaveAsNewProject)
+        state.saveProject()
+        try await idle()
+        precondition(!state.hasDirtyFrames)
+
+        state.beginContinuousEdit()
+        state.mutateActive(continuous: true) { $0.midtone = 10 }
+        state.saveProject()
+        state.mutateActive(continuous: true) { $0.midtone = 20 }
+        state.endContinuousEdit()
+        try await idle()
+        let disk = try Data(contentsOf: project)
+        let reopened = try WBFileLoader.load(bytes: disk, fileName: "test.openwb").frames
+        precondition(reopened.count == 1 && reopened[0].midtone == 10)
+        precondition(state.hasDirtyFrames && state.activeFrame?.midtone == 20)
+        state.undo()
+        state.beginContinuousEdit()
+        state.mutateActive(continuous: true) { $0.midtone = 10 }
+        state.endContinuousEdit()
+        precondition(!state.hasDirtyFrames && state.canRedo)
+
+        state.openURLs([extra])
+        try await idle()
+        precondition(state.hasDirtyFrames && state.mustSaveAsNewProject && state.currentProjectURL == nil)
+        state.importMarker(from: extra)
+        try await idle()
+        precondition(state.activeTool == .marker)
+        state.activeFrameID = state.frames[0].id
+        precondition(state.activeTool == .browse)
+        state.removeFrame(state.frames[0].id)
+        precondition(state.mustSaveAsNewProject && state.currentProjectURL == nil)
+        let original = try Data(contentsOf: project)
+        precondition(original == disk)
+        state.clearWorkspace(confirmed: true)
+        precondition(!state.hasDirtyFrames)
+        let zip = buildSimpleZip([("a.png", png), ("b.png", png)])
+        state.frames = try WBFileLoader.load(bytes: zip, fileName: "batch.zip").frames
+        state.frames[1].lanes = [WBLane(x: 0, end: 1, name: "A")]
+        state.activeFrameID = state.frames[0].id
+        state.presentExportSheet(isMerge: true)
+        precondition(!state.exportOptions.includeLaneLabels)
+        state.setExportBundling(true)
+        precondition(state.exportOptions.includeLaneLabels && state.exportOptions.includeLaneBoxes)
+        state.setExportBundling(false)
+        precondition(!state.exportOptions.includeLaneLabels && !state.exportOptions.includeLaneBoxes)
+        state.presentExportSheet(isMerge: false)
+        state.setExportBundling(true)
+        precondition(!state.exportOptions.includeLaneLabels && !state.exportOptions.includeLaneBoxes)
+        state.activeFrameID = state.frames[1].id
+        state.presentExportSheet(isMerge: true)
+        state.exportOptions.includeLaneBoxes = false
+        state.setExportBundling(true)
+        precondition(state.exportOptions.includeLaneLabels && !state.exportOptions.includeLaneBoxes)
+        state.frames = [try wideMarkerFrame()]
+        state.activeFrameID = state.frames[0].id
+        let centered = state.frames[0].marker
+        state.frames[0].marker?.x = 10
+        state.centerMarker()
+        precondition(state.frames[0].marker == centered)
+        _ = try WBProjectCodec.pack(frames: state.frames)
+
+        // Free Rotation Undo/Redo, drift-free discrete & continuous round-trips, session token guard, and large-image limit
+        let rotPng = try RasterCodec.writePNG(width: 20, height: 10, pixels: Array(repeating: 40_000, count: 200), bits: 16, markDerived: false)
+        state.frames = try WBFileLoader.load(bytes: rotPng, fileName: "blot.png").frames
+        state.activeFrameID = state.frames[0].id
+        state.activeTool = .rotate
+        state.addLane(x0: 12, x1: 18)
+        state.frames[0].lanes[0].name = "p-AKT"
+        state.frames[0].lanes[0].sample = "KO"
+        let origLane = state.activeFrame!.lanes[0]
+
+        // P0-2: Discrete round-trips (+90°/-90° and +0.1°/-0.1°) must restore exact lane coordinates
+        state.rotateRight90()
+        precondition(state.activeFrame?.displayWidth == 10 && state.activeFrame?.displayHeight == 20)
+        state.rotateLeft90()
+        precondition(state.activeFrame?.rotationDegrees == 0.0)
+        precondition(state.activeFrame?.lanes[0].x == origLane.x && state.activeFrame?.lanes[0].end == origLane.end, "Discrete 90° round-trip drifted lane")
+        state.rotateBy(0.1)
+        state.rotateBy(-0.1)
+        precondition(state.activeFrame?.lanes[0].x == origLane.x && state.activeFrame?.lanes[0].end == origLane.end, "Discrete 0.1° round-trip drifted lane")
+
+        // P0-2: 20x1 image rotated 90° (displayWidth=1) must NOT permanently delete lane metadata when rotated back
+        let stripPng = try RasterCodec.writePNG(width: 20, height: 1, pixels: Array(repeating: 40_000, count: 20), bits: 16, markDerived: false)
+        state.frames = try WBFileLoader.load(bytes: stripPng, fileName: "strip.png").frames
+        state.activeFrameID = state.frames[0].id
+        state.addLane(x0: 4, x1: 16)
+        state.frames[0].lanes[0].name = "Actin"
+        state.frames[0].lanes[0].sample = "WT"
+        state.rotateRight90()
+        precondition(state.activeFrame?.displayWidth == 1 && state.activeFrame?.lanes.isEmpty == true)
+        state.rotateLeft90()
+        precondition(state.activeFrame?.lanes.count == 1 && state.activeFrame?.lanes[0].x == 4 && state.activeFrame?.lanes[0].end == 16)
+        precondition(state.activeFrame?.lanes[0].name == "Actin" && state.activeFrame?.lanes[0].sample == "WT", "Lane metadata lost after narrow rotation")
+
+        // Restore 20x10 frame for continuous drag, stale-token Undo guard, and large-image guard
+        state.frames = try WBFileLoader.load(bytes: rotPng, fileName: "blot.png").frames
+        state.activeFrameID = state.frames[0].id
+        state.addLane(x0: 12, x1: 18)
+        let tok1 = state.beginRotationDrag()
+        state.setRotation(45.0, continuous: true, sessionToken: tok1)
+        state.setRotation(127.6, continuous: true, sessionToken: tok1)
+        state.setRotation(-142.3, continuous: true, sessionToken: tok1)
+        state.setRotation(0.0, continuous: true, sessionToken: tok1)
+        state.endRotationDrag(sessionToken: tok1)
+        precondition(state.activeFrame?.rotationDegrees == 0.0)
+        precondition(state.activeFrame?.lanes[0].x == 12 && state.activeFrame?.lanes[0].end == 18)
+
+        // P1-3: Undo mid-rotation invalidates token so trailing gesture events cannot overwrite Undo or clear Redo
+        let tok2 = state.beginRotationDrag()
+        state.setRotation(15.0, continuous: true, sessionToken: tok2)
+        state.undo()
+        precondition(state.activeFrame?.rotationDegrees == 0.0 && !state.isAdjustingRotation && state.canRedo)
+        state.setRotation(15.0, continuous: true, sessionToken: tok2)
+        state.endRotationDrag(sessionToken: tok2)
+        precondition(state.activeFrame?.rotationDegrees == 0.0 && state.canRedo, "Stale rotation gesture overwrote Undo")
+
+        // P1-4: Busy state immediately terminates active rotation preview session
+        let tok3 = state.beginRotationDrag()
+        state.setRotation(33.4, continuous: true, sessionToken: tok3)
+        state.isBusy = true
+        precondition(!state.isAdjustingRotation)
+        state.isBusy = false
+        state.setRotation(99.0, continuous: true, sessionToken: tok3)
+        precondition(state.activeFrame?.rotationDegrees == 33.4)
+
+        // Quick lossless 90° turns, Undo/Redo, and resetDisplay
+        state.resetRotation()
+        state.rotateRight90()
+        precondition(state.activeFrame?.rotationDegrees == 90.0 && state.activeFrame?.isLosslessRotation == true)
+        state.setRotation(93.5, continuous: false)
+        state.undo()
+        precondition(state.activeFrame?.rotationDegrees == 90.0)
+        state.undo()
+        precondition(state.activeFrame?.rotationDegrees == 0.0 && state.activeFrame?.lanes.first?.x == 12 && state.activeFrame?.lanes.first?.end == 18)
+        state.redo()
+        precondition(state.activeFrame?.rotationDegrees == 90.0)
+        state.resetDisplay()
+        precondition(state.activeFrame?.isRotated == false && state.activeFrame?.lanes.first?.x == 12 && state.activeFrame?.lanes.first?.end == 18)
+
+        // P0-1: Oversized rotated bounding box (16384x512 @ 30°) is rejected without silent cropping, while 90° lossless works
+        let widePage = DecodedRasterPage(width: 16_384, height: 512, pixels: [UInt16](repeating: 30_000, count: 16_384 * 512), bits: 16, label: "")
+        let wideFrame = WBFileLoader.makeFrame(
+            page: widePage, displayName: "wide.tif", sourceName: "wide.tif",
+            sourceURL: nil, sourceHash: nil, container: nil, archive: nil, channelIndex: 0
+        )
+        state.frames = [wideFrame]
+        state.activeFrameID = wideFrame.id
+        state.setRotation(30.0, continuous: false)
+        precondition(state.activeFrame?.rotationDegrees == 0.0, "Oversized arbitrary rotation should be rejected")
+        state.rotateRight90()
+        precondition(state.activeFrame?.rotationDegrees == 90.0 && state.activeFrame?.displayWidth == 512 && state.activeFrame?.displayHeight == 16_384)
+        print("PASS: project binding, unsaved changes, mid-edit save, redo, Marker reset, 360° free rotation and batch export defaults")
+    }
+    #endif
 
     // MARK: - 1. TIFF (16-bit full range, 8-bit, WhiteIsZero, BE, Orientation, Deflate, PackBits, Predictor)
 
@@ -71,7 +264,8 @@ struct VerifyCore {
     }
 
     static func buildSyntheticBETIFF(
-        w: Int, h: Int, bits: Int, compression: Int, photo: Int, predictor: Int, orientation: Int, strip: Data
+        w: Int, h: Int, bits: Int, compression: Int, photo: Int, predictor: Int, orientation: Int, strip: Data,
+        samples: Int = 1
     ) -> Data {
         let tags: [(UInt16, UInt16, UInt32)] = [
             (256, 4, UInt32(w)),
@@ -81,7 +275,7 @@ struct VerifyCore {
             (262, 3, UInt32(photo)),
             (273, 4, UInt32(8 + 2 + 12 * 12 + 4)),
             (274, 3, UInt32(orientation)),
-            (277, 3, 1),
+            (277, 3, UInt32(samples)),
             (278, 4, UInt32(h)),
             (279, 4, UInt32(strip.count)),
             (317, 3, UInt32(predictor)),
@@ -116,7 +310,7 @@ struct VerifyCore {
         precondition(dec.width == 256 && dec.height == 256 && dec.bits == 16)
         precondition(dec.pixels == pixels)
         precondition(dec.isDerived == true)
-        precondition(dec.pngWindowRange?.lo == 1200 && dec.pngWindowRange?.hi == 48000)
+        precondition(dec.windowRange?.lo == 1200 && dec.windowRange?.hi == 48000)
 
         // Inject Magic WB SIMULATION and assert rejection
         let simPayload = Data("Description\0Magic WB SIMULATION".utf8)
@@ -160,7 +354,7 @@ struct VerifyCore {
         let raw1 = Data([1, 0, 2, 0, 3, 0, 4, 0])
         let raw2 = Data([10, 0, 20, 0, 30, 0, 40, 0])
         let itemXML = Data("<root><channel_count>2</channel_count></root>".utf8)
-        let imgXML1 = Data(#"<root><size_pix width="2" height="2"/><image zero_is="black"/><application value="Chemi"/></root>"#.utf8)
+        let imgXML1 = Data(#"<root><!-- <size_pix width="4" height="1"/><image zero_is="white"/> --><size_pix width="2" height="2"/><image zero_is="black"/><application value="Chemi"/></root>"#.utf8)
         let imgXML2 = Data(#"<root><size_pix width="2" height="2"/><image zero_is="white"/><application value="Colorimetric"/></root>"#.utf8)
         var mscn = Data()
         mscn.append(Data("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n".utf8))
@@ -182,6 +376,13 @@ struct VerifyCore {
         precondition(multi.count == 2)
         precondition(multi[0].label == "Chemi" && multi[0].pixels == [1, 2, 3, 4] && multi[0].displayInverted == false)
         precondition(multi[1].label == "Colorimetric" && multi[1].pixels == [10, 20, 30, 40] && multi[1].displayInverted == true)
+        precondition(multi.allSatisfy { !$0.isDerived })
+        let untagged = try ExposureCodec.read(bytes: Data("X-Open-WB-Derived: false\r\n".utf8) + mscn, fileName: "plain.mscn")
+        precondition(untagged.allSatisfy { !$0.isDerived })
+        for header in ["X-Open-WB-Derived: true", "X-Magic-WB-Derived: true", "Comment: Magic WB DERIVED"] {
+            let tagged = try ExposureCodec.read(bytes: Data("\(header)\r\n".utf8) + mscn, fileName: "tagged.mscn")
+            precondition(tagged.allSatisfy(\.isDerived), "Missed SCN header: \(header)")
+        }
     }
 
     // MARK: - 4. Legacy 1SC & CLX
@@ -199,6 +400,11 @@ struct VerifyCore {
         for v in expected { clx.appendUInt16LE(v) }
         let decCLX = try ExposureCodec.read(bytes: clx, fileName: "test.clx")
         precondition(decCLX.count == 1 && decCLX[0].width == 4 && decCLX[0].height == 2 && decCLX[0].pixels == expected)
+        let zipped = try WBFileLoader.load(bytes: buildSimpleZip([("image.clx", clx)]), fileName: "blot.zip")
+        precondition(zipped.isExperimentalCLX, "ZIP import lost the CLX warning")
+        let restored = try WBFileLoader.load(bytes: WBProjectCodec.pack(frames: zipped.frames), fileName: "blot.openwb")
+        precondition(restored.isExperimentalCLX && restored.frames[0].isUnmodifiedSensorSource)
+        try checkTruncatedName(zipped.frames[0], ext: "clx")
 
         // Synthetic 1SC (2x2 16-bit bottom-up flip)
         var fsc = Data(count: 380)
@@ -329,8 +535,21 @@ struct VerifyCore {
         precondition(loaded.frames.count == 1)
         var frame = loaded.frames[0]
         precondition(!frame.isDerived, "True sensor FCZ must not be marked derived")
+        precondition(frame.isUnmodifiedSensorSource)
         precondition(frame.rawPixels == sensorPixels)
         precondition(frame.canExportDerivedFCZ)
+        let displayCopy = try RasterCodec.decodePNG(WBExporter.encodeSaveCopy(frame: frame))
+        let displayLUT = WBDisplayEngine.grayMap(for: frame)
+        precondition(displayCopy.pixels == sensorPixels.map { displayLUT[Int($0)] }, "FCZ default window missing from copy")
+        let runOnly = buildSimpleZip([("run.xml", runXML), ("sensor_raw.png", sensorPNG)])
+        let mixed = buildSimpleZip([("a.fcz", fczBytes), ("b.png", dispPNG), ("c.fcz", runOnly)])
+        let batch = try WBFileLoader.load(bytes: mixed, fileName: "mixed.zip").frames
+        precondition(batch.map(\.canExportDerivedFCZ) == [true, false, false])
+        precondition(batch[0].archive != nil && batch.allSatisfy { $0.archive === batch[0].archive })
+        let project = try WBProjectCodec.pack(frames: batch)
+        let restored = try WBFileLoader.load(bytes: project, fileName: "mixed.openwb").frames
+        precondition(restored.map(\.canExportDerivedFCZ) == [true, false, false])
+        precondition(restored.allSatisfy { $0.archive == nil })
 
         // First derivation: lo=8000, hi=45000, inv=true
         frame.lo = 8000
@@ -342,6 +561,7 @@ struct VerifyCore {
         let loaded2 = try WBFileLoader.load(bytes: derivedFCZ1, fileName: "Chemi_MagicWB_DERIVED.fcz")
         var frame2 = loaded2.frames[0]
         precondition(frame2.isDerived == true)
+        precondition(!frame2.isUnmodifiedSensorSource)
         precondition(frame2.lo == 8000 && frame2.hi == 45000 && frame2.displayInverted == true)
         frame2.lo = 12000
         frame2.hi = 40000
@@ -526,7 +746,782 @@ struct VerifyCore {
         precondition(decCopy[0].isDerived && decCopy[0].width == w && decCopy[0].height == h && decCopy[0].bits == 16)
     }
 
+    // MARK: - 9. Original grayscale vs converted pixels, including project and TIFF round trips
+
+    static func testSourceClassification() throws {
+        let raw = try RasterCodec.writeTIFF(width: 1, height: 1, pixels: [1234], bits: 16, markDerived: false)
+        let gray = try RasterCodec.writePNG(width: 1, height: 1, pixels: [1234], bits: 16, markDerived: false)
+        let eight = try RasterCodec.writePNG(width: 1, height: 1, pixels: [257], bits: 8, markDerived: false)
+        let rgb = buildSyntheticBETIFF(
+            w: 1, h: 1, bits: 16, compression: 1, photo: 2, predictor: 1, orientation: 1,
+            strip: Data([255, 255, 0, 0, 0, 0]), samples: 3
+        )
+        let marked = try RasterCodec.writeTIFF(width: 1, height: 1, pixels: [1234], bits: 16)
+        let whiteZero = buildSyntheticBETIFF(
+            w: 1, h: 1, bits: 16, compression: 1, photo: 0, predictor: 1, orientation: 1, strip: Data([0, 1])
+        )
+        var transparent = gray
+        let chunk = Data("tRNS".utf8) + Data([0x04, 0xD2])
+        var trns = Data()
+        trns.appendUInt32BE(2)
+        trns.append(chunk)
+        trns.appendUInt32BE(ZlibCodec.crc32(chunk))
+        transparent.insert(contentsOf: trns, at: 33)
+        let zip = buildSimpleZip([
+            ("raw.tif", raw), ("gray.png", gray), ("eight.png", eight), ("rgb.tif", rgb), ("derived.tif", marked),
+            ("inverse.tif", whiteZero), ("transparent.png", transparent)
+        ])
+        let imported = try WBFileLoader.load(bytes: zip, fileName: "samples.zip").frames
+        let project = try WBProjectCodec.pack(frames: imported)
+        let reopened = try WBFileLoader.load(bytes: project, fileName: "samples.openwb").frames
+        var opts = WBExportOptions()
+        opts.format = .rawTIFF16
+        for frames in [imported, reopened] {
+            precondition(frames.count == 7)
+            for f in frames {
+                let original = ["raw.tif", "gray.png"].contains(f.name)
+                precondition(f.isUnmodifiedSensorSource == original, "Wrong original label for \(f.name)")
+                let export = try WBExporter.encodeSingle(frame: f, options: opts)
+                let decoded = try WBFileLoader.load(bytes: export.data, fileName: export.fileName).frames[0]
+                precondition(decoded.rawPixels == f.rawPixels)
+                precondition(decoded.isDerived == !original && decoded.isUnmodifiedSensorSource == original,
+                             "Wrong TIFF provenance after exporting \(f.name)")
+            }
+        }
+
+        var old = try JSONSerialization.jsonObject(with: project) as! [String: Any]
+        var oldFrames = old["frames"] as! [[String: Any]]
+        for index in oldFrames.indices { oldFrames[index].removeValue(forKey: "nativeGray16") }
+        old["frames"] = oldFrames
+        let legacy = try WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: old), fileName: "legacy.openwb")
+        precondition(legacy.frames.allSatisfy { !$0.isUnmodifiedSensorSource })
+        precondition(legacy.frames.map(\.rawPixels) == imported.map(\.rawPixels))
+    }
+
+    // MARK: - 10. Display copies in external viewers and camera orientation
+
+    static func testDisplayCopiesAndOrientation() throws {
+        for (bits, pixels) in [(16, [500, 2000, 3500] as [UInt16]), (8, [2570, 5140, 7710])] {
+            // Exercise a saved 8-bit display window and a computed 16-bit window.
+            let png = try RasterCodec.writePNG(
+                width: 3, height: 1, pixels: pixels, bits: bits,
+                windowRange: bits == 8 ? (2570, 7710) : nil, markDerived: false
+            )
+            var f = try WBFileLoader.load(bytes: png, fileName: "dark.png").frames[0]
+            let copy = try RasterCodec.decodePNG(WBExporter.encodeSaveCopy(frame: f))
+            let expected: [UInt16] = [0, bits == 16 ? 32768 : 32896, 65535]
+            precondition(copy.bits == bits && copy.isDerived && copy.pixels == expected, "Display copy missed initial \(bits)-bit window")
+            precondition(copy.windowRange?.lo == 0 && copy.windowRange?.hi == 65535, "Copy would be stretched twice")
+            precondition(f.rawPixels == pixels)
+            f.lo = 0
+            f.hi = 65535
+            let identity = try RasterCodec.decodePNG(WBExporter.encodeSaveCopy(frame: f))
+            precondition(identity.pixels == pixels)
+        }
+
+        let image = WBDisplayEngine.renderCGImage(width: 3, height: 2, pixels: [0, 1, 2, 3, 4, 5],
+                                                  screen: [0, 50, 100, 150, 200, 250])!
+        func jpeg(_ orientation: Int) throws -> DecodedRasterPage {
+            let data = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
+            let props: [CFString: Any] = [kCGImagePropertyOrientation: orientation, kCGImageDestinationLossyCompressionQuality: 1.0]
+            CGImageDestinationAddImage(dest, image, props as CFDictionary)
+            precondition(CGImageDestinationFinalize(dest))
+            return try RasterCodec.decodeBitmap(data as Data)
+        }
+        let storage = try jpeg(1).pixels
+        precondition(Set(storage).count == 6)
+        let orders = [
+            [0, 1, 2, 3, 4, 5], [2, 1, 0, 5, 4, 3], [5, 4, 3, 2, 1, 0], [3, 4, 5, 0, 1, 2],
+            [0, 3, 1, 4, 2, 5], [3, 0, 4, 1, 5, 2], [5, 2, 4, 1, 3, 0], [2, 5, 1, 4, 0, 3]
+        ]
+        for (index, order) in orders.enumerated() {
+            let orientation = index + 1
+            let page = try jpeg(orientation)
+            precondition(page.width == (orientation < 5 ? 3 : 2) && page.height == (orientation < 5 ? 2 : 3),
+                         "Incorrect JPEG dimensions for orientation \(orientation)")
+            precondition(page.pixels == order.map { storage[$0] }, "Incorrect JPEG pixels for orientation \(orientation)")
+            for bits in [8, 16] {
+                let values = bits == 8 ? [0, 257, 514, 771, 1028, 1285] as [UInt16] : [1, 43, 279, 512, 4511, 65432]
+                var png = try RasterCodec.writePNG(width: 3, height: 2, pixels: values, bits: bits, markDerived: false)
+                let o = UInt8(orientation)
+                let le: [UInt8] = [73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,o,0,0,0,0,0,0,0]
+                let be: [UInt8] = [77,77,0,42,0,0,0,8,0,1,1,18,0,3,0,0,0,1,0,o,0,0,0,0,0,0]
+                let body = Data("eXIf".utf8) + Data(bits == 8 ? le : be)
+                var chunk = Data()
+                chunk.appendUInt32BE(26)
+                chunk.append(body)
+                chunk.appendUInt32BE(ZlibCodec.crc32(body))
+                png.insert(contentsOf: chunk, at: bits == 8 ? 33 : png.count - 12)
+                let decoded = try RasterCodec.decodePNG(png)
+                precondition(decoded.width == page.width && decoded.height == page.height)
+                precondition(decoded.pixels == order.map { values[$0] }, "Incorrect \(bits)-bit PNG orientation \(orientation)")
+            }
+        }
+    }
+
+    // MARK: - 11. Undo/redo snapshots of one Marker share a single immutable pixel buffer
+
+    static func testMarkerHistoryBudget() throws {
+        let png = try RasterCodec.writePNG(width: 4, height: 4, pixels: Array(repeating: 1000, count: 16))
+        var f = try WBFileLoader.load(bytes: png, fileName: "blot.png").frames[0]
+        func newMarker() throws -> WBMarker {
+            let source = try WBFileLoader.load(bytes: png, fileName: "marker.png").frames[0]
+            return WBFileLoader.makeMarker(from: source, targetWidth: 4, targetHeight: 4)
+        }
+        f.marker = try newMarker()
+        for _ in 0..<50 {
+            f.past.append(f.snapshot())
+            f.marker?.x += 1
+        }
+        precondition(WBFileLoader.workspaceBytes([f]) == 64)
+        f.marker = nil
+        f.future = f.past
+        f.past = []
+        precondition(WBFileLoader.workspaceBytes([f]) == 64)
+        f.marker = try newMarker()
+        precondition(WBFileLoader.workspaceBytes([f]) == 96)
+    }
+
     // MARK: - Helper: Minimal Uncompressed ZIP Builder for Synthetic Tests
+
+    static func checkTruncatedName(_ frame: WBFrame, ext: String) throws {
+        var root = try JSONSerialization.jsonObject(with: WBProjectCodec.pack(frames: [frame])) as! [String: Any]
+        var sources = root["sources"] as! [[String: Any]]
+        var rows = root["frames"] as! [[String: Any]]
+        rows[0].removeValue(forKey: "fczPath")
+        rows[0].removeValue(forKey: "fczGraySHA256")
+        for base in (252...255).map({ String(repeating: "a", count: $0) }) + [String(repeating: "a", count: 252) + ".v1"] {
+            let name = String((base + "." + ext).prefix(255))
+            rows[0]["source"] = name
+            root["frames"] = rows
+            sources[0]["name"] = name
+            root["sources"] = sources
+            let old = try WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: root), fileName: "old.openwb")
+            let reopened = try WBFileLoader.load(bytes: WBProjectCodec.pack(frames: old.frames), fileName: "new.openwb")
+            precondition(reopened.frames[0].container?.fileExtension == ext && reopened.frames[0].rawPixels == frame.rawPixels)
+        }
+    }
+
+    static func testProjectSourceNames() throws {
+        let scn = try ExposureCodec.createDerivedSCN(
+            width: 2, height: 1, pixels: [13, 81], sourceName: "a.tif", sourceHash: nil,
+            sourceDerived: false, inverted: false, displayParameters: nil
+        )
+        let long = String(repeating: "a", count: 252) + ".scn"
+        let chinese = String(repeating: "曝光", count: 120) + ".scn"
+        let zip = buildSimpleZip([(long, scn), (chinese, scn)])
+        let batch = try WBFileLoader.load(bytes: zip, fileName: "long.zip")
+        let project = try WBProjectCodec.pack(frames: batch.frames)
+        let frames = try WBFileLoader.load(bytes: project, fileName: "long.openwb").frames
+        precondition(frames.count == 2)
+        for f in frames {
+            precondition(f.container?.fileExtension == "scn" && f.sourceName.utf8.count <= 255 && f.rawPixels == [13, 81])
+            precondition(WBExporter.suggestedSaveCopyName(for: f).name.utf8.count <= 255)
+        }
+        var root = try JSONSerialization.jsonObject(with: project) as! [String: Any]
+        var sources = root["sources"] as! [[String: Any]]
+        sources[0]["name"] = String(long.prefix(255))
+        root["sources"] = sources
+        let prior = try WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: root), fileName: "old.openwb")
+        precondition(prior.frames[0].container?.fileExtension == "scn" && prior.frames[0].rawPixels == [13, 81])
+        precondition(WBFileLoader.cleanLeaf("a." + String(repeating: "z", count: 300)).utf8.count <= 255)
+        precondition((try? WBProjectCodec.pack(frames: [frames[0], frames[0]])) == nil)
+    }
+
+    static func testFCZIndexSelection() throws {
+        let raw = try RasterCodec.writePNG(width: 2, height: 1, pixels: [50000, 4000], bits: 16, markDerived: false)
+        let backup = try RasterCodec.writePNG(width: 2, height: 1, pixels: [100, 200], bits: 16, markDerived: false)
+        func index(_ name: String) -> Data {
+            Data("""
+            <analysis><!-- <image_size><x>9</x></image_size><image><file>old.png</file></image> -->
+            <Image><!-- <file_name>old.png</file_name><black>10</black> -->
+            <File_Name>\(name)</File_Name><black>30</black><white>50000</white><gamma>1</gamma><invert>False</invert>
+            </Image></analysis>
+            """.utf8)
+        }
+        let root = [("analysis.xml", index("sensor.png")), ("sensor.png", raw)]
+        let other = [("backup/analysis.xml", index("sensor.png")), ("backup/sensor.png", backup)]
+        for order in [root + other, other + root] {
+            let f = try WBFileLoader.load(bytes: buildSimpleZip(order), fileName: "order.fcz").frames
+            precondition(f.count == 1 && f[0].rawPixels == [50000, 4000] && f[0].lo == 30 && f[0].canExportDerivedFCZ)
+        }
+        let sub = try FCZCodec.read(bytes: buildSimpleZip([
+            ("run/analysis.xml", index(#".\raw\A&amp;B.png"#)), ("run/raw/A&B.png", raw)
+        ]))
+        precondition(sub.count == 1 && sub[0].pixels == [50000, 4000] && !sub[0].canExportDerivedFCZ)
+        let invalid = [
+            other + [("B/run.xml", index("sensor.png")), ("B/sensor.png", raw)],
+            [("analysis.xml", index("raw/sensor.png")), ("backup/sensor.png", backup)],
+            [("analysis.xml", Data("<analysis/>".utf8)), ("display.png", raw), ("dark.png", backup)],
+            [("analysis.xml", index("Open WB/OWB-view-x.png")), ("Open WB/OWB-view-x.png", raw)],
+            [("analysis.xml", index("sensor.png</File_Name><File_Name>old.png")), ("sensor.png", raw), ("old.png", backup)]
+        ]
+        for entries in invalid {
+            precondition((try? FCZCodec.read(bytes: buildSimpleZip(entries))) == nil, "Ambiguous or unindexed exposure accepted")
+        }
+        var frame = try WBFileLoader.load(bytes: buildSimpleZip(root), fileName: "image.fcz").frames[0]
+        frame.lo = 200
+        frame.midtone = 10
+        let derived = try FCZCodec.deriveDisplayCopy(frame: frame)
+        let entries = try ZipArchive.unzip(derived, mode: .fcz)
+        let xml = String(decoding: entries.first { $0.name == "analysis.xml" }!.bytes, as: UTF8.self)
+        precondition(xml.contains("<black>10</black>") && xml.contains("<black>0</black>") && xml.contains("OWB-view-"))
+        let wrapped = buildSimpleZip(entries.map { ("outer/" + $0.path, $0.bytes) })
+        let reopened = try FCZCodec.read(bytes: wrapped)
+        precondition(reopened.count == 1 && reopened[0].pixels == frame.rawPixels && reopened[0].isDerived)
+        precondition(reopened[0].calibration?.lo == 200 && reopened[0].calibration?.bg == 10 && !reopened[0].canExportDerivedFCZ)
+    }
+
+    static func testFCZProjectIdentity() throws {
+        let a = try RasterCodec.writePNG(width: 2, height: 1, pixels: [100, 200], markDerived: false)
+        let b = try RasterCodec.writePNG(width: 2, height: 1, pixels: [50000, 4000], markDerived: false)
+        let image = "<image><file_name>sensor.png</file_name></image>"
+        let index = Data("<analysis>\(image)</analysis>".utf8)
+        let root = [("analysis.xml", index), ("sensor.png", b)]
+        let backup = [("backup/analysis.xml", index), ("backup/sensor.png", a)]
+        let comment = Data("<analysis><!--<image><file>prior.png</file></image>-->\(image)</analysis>".utf8)
+        let commented = [("analysis.xml", comment), ("sensor.png", b), ("prior.png", a)]
+        let nested = Data(#"<analysis><image><file_name>.\raw\A&amp;B.png</file_name></image></analysis>"#.utf8)
+        let single = [("run/analysis.xml", nested), ("run/raw/A&B.png", b)]
+        let verified = try FCZCodec.read(bytes: buildSimpleZip(single), verifyLegacyChannels: true)
+        precondition(verified[0].pixels == [50000, 4000])
+        let collision = buildSimpleZip(single + [("raw/A&B.png", a)])
+        precondition((try? FCZCodec.read(bytes: collision, verifyLegacyChannels: true)) == nil)
+        let gamma = Data("""
+        <analysis><image><file>sensor.png</file><black>0</black><white>65535</white>
+        <!-- <gamma>3</gamma> --><gamma>1</gamma></image></analysis>
+        """.utf8)
+        let src = buildSimpleZip([("analysis.xml", gamma), ("sensor.png", b)])
+        let frames = try WBFileLoader.load(bytes: src, fileName: "gamma.fcz").frames
+        let saved = try WBProjectCodec.pack(frames: frames)
+        var legacy = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+        var oldRows = legacy["frames"] as! [[String: Any]]
+        oldRows[0].removeValue(forKey: "fczPath")
+        oldRows[0].removeValue(forKey: "fczGraySHA256")
+        legacy["frames"] = oldRows
+        let warned = try WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: legacy), fileName: "gamma.openwb")
+        precondition(warned.mustSaveAsNewProject && !warned.warnings.isEmpty && warned.frames[0].calibration?.gamma == 1)
+        let current = try WBFileLoader.load(bytes: saved, fileName: "new.openwb")
+        precondition(!current.mustSaveAsNewProject && current.warnings.isEmpty)
+        for (entries, compatible) in [(root + backup, true), (backup + root, false), (commented, false)] {
+            var f = try WBFileLoader.load(bytes: buildSimpleZip(entries), fileName: "gel.fcz").frames[0]
+            f.lanes = [WBLane(x: 0, end: 1, name: "control")]
+            let project = try WBProjectCodec.pack(frames: [f])
+            let reopened = try WBFileLoader.load(bytes: project, fileName: "new.openwb").frames[0]
+            precondition(reopened.rawPixels == [50000, 4000] && reopened.lanes.first?.name == "control")
+            var obj = try JSONSerialization.jsonObject(with: project) as! [String: Any]
+            var rows = obj["frames"] as! [[String: Any]]
+            for key in ["fczPath", "fczGraySHA256", "sourceHash"] {
+                var changed = rows
+                changed[0][key] = "mismatch"
+                obj["frames"] = changed
+                let altered = try JSONSerialization.data(withJSONObject: obj)
+                precondition((try? WBFileLoader.load(bytes: altered, fileName: "bad.openwb")) == nil)
+            }
+            rows[0].removeValue(forKey: "fczPath")
+            rows[0].removeValue(forKey: "fczGraySHA256")
+            obj["frames"] = rows
+            let old = try JSONSerialization.data(withJSONObject: obj)
+            let migrated = try? WBFileLoader.load(bytes: old, fileName: "legacy.openwb")
+            precondition((migrated != nil) == compatible, "Legacy FCZ assigned a lane to the wrong exposure")
+            if compatible { try checkTruncatedName(f, ext: "fcz") }
+        }
+    }
+
+    static func testFCZPresentationPaths() throws {
+        let sensor = try RasterCodec.writePNG(width: 2, height: 1, pixels: [0, 65535], markDerived: false)
+        let preview = try RasterCodec.writePNG(width: 2, height: 1, pixels: [0, 65535], bits: 8, markDerived: false)
+        let analysis = Data("""
+        <analysis><image><file_name>sensor.png</file_name><black>0</black>
+        <white>65535</white><gamma>1</gamma><invert>False</invert></image></analysis>
+        """.utf8)
+        let run = Data("<run><image><file>sensor.png</file></image></run>".utf8)
+        let names = ["preview.png", "preview1.png", "Preview-2.PNG", "preview_3.png"]
+        for prefix in ["./", ".\\", "././"] {
+            let entries = [("analysis.xml", analysis), ("run.xml", run), ("sensor.png", sensor),
+                           ("previewRaw.png", preview)] + names.map { ($0, preview) }
+            let src = buildSimpleZip(entries.map { (prefix + $0.0, $0.1) })
+            var f = try WBFileLoader.load(bytes: src, fileName: "test.fcz").frames[0]
+            precondition(f.canExportDerivedFCZ)
+            f.displayInverted = true
+            let copy = try FCZCodec.deriveDisplayCopy(frame: f)
+            let files = try ZipArchive.unzip(copy, mode: .fcz)
+            for name in names {
+                let pixels = try RasterCodec.decodePNG(files.first { $0.path == name }!.bytes).pixels
+                precondition(pixels == [65535, 0], "Stale FCZ preview \(name)")
+            }
+            for (name, bytes) in [("run.xml", run), ("sensor.png", sensor), ("previewRaw.png", preview)] {
+                precondition(files.first { $0.path == name }?.bytes == bytes)
+            }
+        }
+    }
+
+    static func wideMarkerFrame() throws -> WBFrame {
+        let base = try RasterCodec.writePNG(width: 32, height: 6000, pixels: Array(repeating: 100, count: 32 * 6000))
+        let wide = try RasterCodec.writePNG(width: 4096, height: 1, pixels: Array(repeating: 200, count: 4096))
+        var f = try WBFileLoader.load(bytes: base, fileName: "base.png").frames[0]
+        let m = try WBFileLoader.load(bytes: wide, fileName: "wide.png").frames[0]
+        f.marker = WBFileLoader.makeMarker(from: m, targetWidth: f.width, targetHeight: f.height)
+        return f
+    }
+
+    static func testMarkerPersistence() throws {
+        var f = try wideMarkerFrame()
+        var m = f.marker!
+        precondition(abs(m.x) <= 1e7 && abs(2 * m.x + Double(m.width) * m.scale - Double(f.width)) < 0.0001)
+        m.calibration = WBDisplayCalibration(lo: 5000, hi: 56000, gamma: 1, inv: false, bg: 0,
+                                             round: false, rounding: Array(repeating: 25, count: 65536))
+        m.lo = 10000
+        m.hi = 20000
+        m.useCalibration = true
+        f.marker = m
+        let reopened = try WBFileLoader.load(bytes: WBProjectCodec.pack(frames: [f]), fileName: "test.openwb").frames[0]
+        precondition(reopened.marker?.calibration == m.calibration && reopened.marker?.lo == m.lo && reopened.marker?.hi == m.hi)
+        precondition(WBDisplayEngine.renderMarker(m)?.dataProvider?.data as Data? ==
+                     WBDisplayEngine.renderMarker(reopened.marker!)?.dataProvider?.data as Data?)
+    }
+
+    static func testBakedDisplayAndHiddenMarkers() throws {
+        let src = try RasterCodec.writeTIFF(width: 2, height: 2, pixels: [500, 1000, 1500, 2000])
+        var f = try WBFileLoader.load(bytes: src, fileName: "dark.tif").frames[0]
+        f.lo = 0
+        f.hi = 5000
+        func screen(_ frame: WBFrame) -> [UInt8] {
+            let map = WBDisplayEngine.screenMap(for: frame, grayMap: WBDisplayEngine.grayMap(for: frame))
+            return frame.rawPixels.map { map[Int($0)] }
+        }
+        let expected = screen(f)
+        precondition(expected == [26, 51, 77, 102])
+        // Only the provenance tag changes length. Preserve the binary payload and MIME framing.
+        func magicSCN(_ data: Data) -> Data {
+            var old = data
+            let tag = Data("OpenWBProvenance".utf8)
+            let legacy = Data("MagicWBProvenance".utf8)
+            let header = Data("Content-Description: ItemHeaderTag".utf8)
+            let end = old.range(of: header)!.lowerBound
+            let start = old.range(of: Data("Content-Length: ".utf8), options: .backwards, in: 0..<end)!.upperBound
+            let len = Int(String(decoding: old[start..<(end - 2)], as: UTF8.self))!
+            while let range = old.range(of: tag) { old.replaceSubrange(range, with: legacy) }
+            old.replaceSubrange(start..<(end - 2), with: String(len + 2).utf8)
+            return old
+        }
+        for baked in [false, true] {
+            let options = WBExportOptions(format: .derivedSCN, bakeDisplayIntoSCN: baked)
+            let legacy = magicSCN(try WBExporter.encodeSingle(frame: f, options: options).data)
+            let frame = try WBFileLoader.load(bytes: legacy, fileName: "old.scn").frames[0]
+            precondition(baked ? screen(frame) == expected : frame.initialDisplay == f.initialDisplay)
+        }
+        let copy = try WBFileLoader.load(bytes: WBExporter.encodeSaveCopy(frame: f), fileName: "copy.tif").frames[0]
+        precondition(screen(copy) == expected)
+        let project = try WBProjectCodec.pack(frames: [copy])
+        let restored = try WBFileLoader.load(bytes: project, fileName: "copy.openwb").frames[0]
+        precondition(restored.initialDisplay == copy.initialDisplay && screen(restored) == expected)
+        for format in [WBExportFormat.tiff8, .tiff16, .derivedSCN, .rawTIFF16] {
+            var opts = WBExportOptions(format: format)
+            opts.bakeDisplayIntoSCN = format == .derivedSCN
+            let out = try WBExporter.encodeSingle(frame: f, options: opts)
+            let reopened = try WBFileLoader.load(bytes: out.data, fileName: out.fileName).frames[0]
+            if format == .rawTIFF16 {
+                precondition(reopened.isDerived && reopened.rawPixels == f.rawPixels && reopened.initialDisplay == f.initialDisplay)
+            } else {
+                precondition(screen(reopened) == expected && reopened.lo == 0 && reopened.hi == 65535)
+            }
+        }
+        let plain = try WBExporter.encodeSingle(frame: f, options: WBExportOptions(format: .derivedSCN))
+        let unbaked = try WBFileLoader.load(bytes: plain.data, fileName: plain.fileName).frames[0]
+        precondition(unbaked.initialDisplay == f.initialDisplay && unbaked.rawPixels == f.rawPixels)
+        let white = try RasterCodec.writePNG(width: 2, height: 2, pixels: Array(repeating: 65535, count: 4))
+        let marker = try WBFileLoader.load(bytes: white, fileName: "marker.png").frames[0]
+        f.marker = WBFileLoader.makeMarker(from: marker, targetWidth: 2, targetHeight: 2)
+        for format in [WBExportFormat.png, .tiff8, .tiff16] {
+            let opts = WBExportOptions(format: format, isMerge: true, bundleIntoSourceZIP: true)
+            for visible in [false, true] {
+                f.marker?.show = visible
+                let out = try WBExporter.encodeSingle(frame: f, options: opts)
+                let result = try WBFileLoader.load(bytes: out.data, fileName: out.fileName).frames[0]
+                precondition((screen(result) == expected) == !visible)
+            }
+        }
+    }
+
+    static func testBundleLimits() throws {
+        let png = try RasterCodec.writePNG(width: 1, height: 1, pixels: [30000])
+        let item = ZipAddition(name: "result.png", bytes: png)
+        let pair = buildSimpleZip([("a.png", png), ("b.png", png)])
+        let partial = try WBFileLoader.load(bytes: pair, fileName: "pair.zip", remainingDecodedBytes: pair.count + 2)
+        precondition(partial.frames.count == 1 && partial.frames[0].archive?.needsFullRecount == true)
+        let recounted = try ZipArchive.bundleResults(sourceZip: pair, additions: [item], importedSource: partial.frames[0].archive)
+        let complete = try WBFileLoader.load(bytes: recounted, fileName: "recounted.zip")
+        precondition(complete.frames.count == 3 && complete.warnings.isEmpty)
+        precondition(ZipArchive.bundleLimitMessage(sourceFiles: 128, results: 128) == nil)
+        precondition(ZipArchive.bundleLimitMessage(sourceFiles: 129, results: 129) != nil)
+        let source = buildSimpleZip((0..<511).map { ("\($0).png", png) } + [("readme.txt", Data())])
+        let atLimit = try ZipArchive.bundleResults(sourceZip: source, additions: [item])
+        let loaded = try ZipArchive.unzip(atLimit)
+        precondition(loaded.count == 512)
+        precondition((try? ZipArchive.bundleResults(sourceZip: atLimit, additions: [item])) == nil)
+
+        // Four small multi-channel files can already fill the entire workspace.
+        func planes(_ count: Int) -> Data {
+            var plane = Data(count: 12)
+            for n: UInt32 in [1, 1, 16, 0, 0, 2] { plane.appendUInt32LE(n) }
+            plane.appendUInt16LE(123)
+            return (0..<count).reduce(into: Data()) { data, _ in data.append(plane) }
+        }
+        let full = planes(128)
+        for n in [127, 128] {
+            let zip = buildSimpleZip([("1.clx", full), ("2.clx", full), ("3.clx", full), ("4.clx", planes(n))])
+            let original = try WBFileLoader.load(bytes: zip, fileName: "many.zip").frames[0].archive!
+            precondition(original.entryCount == 4 && original.frameCount == 384 + n)
+            precondition((original.bundleLimitMessage(results: 1) != nil) == (n == 128))
+            if n == 128 {
+                precondition((try? ZipArchive.bundleResults(sourceZip: zip, additions: [item])) == nil)
+                precondition((try? ZipArchive.bundleResults(sourceZip: zip, additions: [item], importedSource: original)) == nil)
+            } else {
+                let output = try ZipArchive.bundleResults(sourceZip: zip, additions: [item], importedSource: original)
+                let back = try WBFileLoader.load(bytes: output, fileName: "result.zip")
+                precondition(back.warnings.isEmpty && back.frames.count == 512 && back.frames.last?.rawPixels == [30000])
+            }
+        }
+    }
+
+    // MARK: - 19. Distribution-Adaptive Level Scale & Histogram Alignment
+
+    static func testAdaptiveLevelScaleAndHistogram() throws {
+        func verifyScaleInvariants(_ scale: WBLevelScale, label: String) {
+            precondition(scale.levels.count == WBLevelScale.stepCount + 1, "\(label): wrong knot count")
+            precondition(scale.levels.first == 0.0 && scale.levels.last == 65_535.0, "\(label): bad endpoints")
+            for i in 0..<WBLevelScale.stepCount {
+                precondition(scale.levels[i + 1] > scale.levels[i], "\(label): non-monotonic at \(i)")
+            }
+            precondition(scale.position(for: 0) == 0.0 && scale.position(for: 65_535) == 1.0, "\(label): bad pos endpoints")
+            precondition(scale.level(for: 0.0) == 0 && scale.level(for: 1.0) == 65_535, "\(label): bad level endpoints")
+            for v in 0...65_535 {
+                let p = scale.position(for: v)
+                precondition(p >= 0.0 && p <= 1.0, "\(label): pos out of range at \(v)")
+                precondition(scale.level(for: p) == v, "\(label): round-trip drift at \(v) -> \(scale.level(for: p))")
+            }
+        }
+
+        // 1. Dark low-exposure 16-bit WB concentrated in 0...1160 with sparse bright tail
+        var darkPixels: [UInt16] = []
+        darkPixels.reserveCapacity(100_000)
+        for i in 0..<80_000 { darkPixels.append(UInt16(80 + (i % 180))) } // 80% background in 80...259
+        for i in 0..<19_500 { darkPixels.append(UInt16(260 + (i % 901))) } // 19.5% bands in 260...1160
+        for i in 0..<490 { darkPixels.append(UInt16(1161 + (i * 5))) } // 0.49% strong peaks in 1161...3606
+        for _ in 0..<10 { darkPixels.append(65_535) } // hot pixels
+        let darkDist = WBDisplayEngine.computeDistribution(darkPixels, bits: 16)
+        verifyScaleInvariants(darkDist.scale, label: "dark-16bit")
+        let darkHiPos = darkDist.scale.position(for: 1160)
+        // Must give the dense 0...1160 signal majority of slider travel instead of linear 1.77%
+        precondition(darkHiPos > 0.55 && darkHiPos < 0.90, "Expected dark 1160 in 55%...90%, got \(darkHiPos)")
+        // Empty tail above 5000 must be compressed to the right while remaining reachable
+        let tailPos = darkDist.scale.position(for: 5000)
+        precondition(tailPos > darkHiPos && tailPos < 0.96, "Expected sparse tail compressed, got \(tailPos)")
+        let peakBin = Int(darkDist.scale.position(for: 160) * 128.0)
+        let emptyBin = Int(darkDist.scale.position(for: 20_000) * 128.0)
+        precondition(darkDist.bins.count == 128 && darkDist.bins[peakBin] > 0 && darkDist.bins[emptyBin] < darkDist.bins[peakBin] * 0.05)
+
+        // 2. Black-bordered WB (40% literally 0) must NOT create a dead zone at 0 -> 1
+        var borderPixels = [UInt16](repeating: 0, count: 40_000)
+        for i in 0..<50_000 { borderPixels.append(UInt16(180 + (i % 200))) }
+        for i in 0..<10_000 { borderPixels.append(UInt16(380 + (i % 1600))) }
+        let borderDist = WBDisplayEngine.computeDistribution(borderPixels, bits: 16)
+        verifyScaleInvariants(borderDist.scale, label: "black-border")
+        precondition(borderDist.scale.position(for: 1) < 0.01, "Black border created dead zone at 0->1")
+        precondition(borderDist.scale.position(for: 1160) > 0.50, "Bordered blot signal not expanded")
+
+        // 3. Uniform 8-bit image stays essentially linear
+        var uniform8: [UInt16] = []
+        uniform8.reserveCapacity(256 * 64)
+        for k in 0..<256 {
+            for _ in 0..<64 { uniform8.append(UInt16(k * 257)) }
+        }
+        let u8Dist = WBDisplayEngine.computeDistribution(uniform8, bits: 8)
+        verifyScaleInvariants(u8Dist.scale, label: "uniform-8bit")
+        precondition(abs(u8Dist.scale.position(for: 32_768) - 0.5) < 0.02, "Uniform 8-bit drifted from linear")
+
+        // 4. Dark 8-bit image (0...30 out of 255) expands smoothly with no barcode gaps in histogram
+        var dark8: [UInt16] = []
+        for k in 3...12 { dark8.append(contentsOf: repeatElement(UInt16(k * 257), count: 2000)) }
+        for k in 13...30 { dark8.append(contentsOf: repeatElement(UInt16(k * 257), count: 300)) }
+        let d8Dist = WBDisplayEngine.computeDistribution(dark8, bits: 8)
+        verifyScaleInvariants(d8Dist.scale, label: "dark-8bit")
+        precondition(d8Dist.scale.position(for: 30 * 257) > 0.70, "Dark 8-bit signal not expanded")
+        // Verify contiguous non-zero histogram bars across the occupied range (no 8-bit comb artifacts)
+        let occStart = Int(d8Dist.scale.position(for: 3 * 257) * 128.0) + 1
+        let occEnd = Int(d8Dist.scale.position(for: 30 * 257) * 128.0) - 1
+        precondition(occEnd > occStart + 20)
+        for b in occStart...occEnd {
+            precondition(d8Dist.bins[b] > 0, "8-bit histogram gap at adaptive bin \(b)")
+        }
+
+        // 5. Degenerate distributions: solid single value (no cross-bin double counting), empty, and 2-pixel adjacent image
+        let solidDist = WBDisplayEngine.computeDistribution([UInt16](repeating: 511, count: 1000), bits: 16)
+        precondition(solidDist.scale == .linear, "Solid image must fall back to linear scale")
+        verifyScaleInvariants(solidDist.scale, label: "solid")
+        precondition(solidDist.bins[0] > 0 && solidDist.bins[1] == 0, "Solid 511 double-counted into bin 1")
+
+        let emptyDist = WBDisplayEngine.computeDistribution([], bits: 16)
+        precondition(emptyDist.scale == .linear, "Empty pixels must fall back to linear scale")
+        verifyScaleInvariants(emptyDist.scale, label: "empty")
+
+        let adjDist = WBDisplayEngine.computeDistribution([100, 101], bits: 16)
+        verifyScaleInvariants(adjDist.scale, label: "adjacent-2px")
+    }
+
+    // MARK: - 20. Non-Destructive 360° Free Rotation (Lossless 90°, Full-Circle Arbitrary Angles, Border Fill, Project & Exports)
+
+    static func testNonDestructiveRotationAndExports() throws {
+        // 0. Angle normalization & exact-quarter-turn classification across full 360°
+        precondition(WBDisplayEngine.normalizeRotation(0.0) == 0.0)
+        precondition(WBDisplayEngine.normalizeRotation(-0.02) == 0.0)
+        precondition(WBDisplayEngine.normalizeRotation(0.1) == 0.1, "0.1° must not be snapped away")
+        precondition(WBDisplayEngine.normalizeRotation(-0.1) == -0.1, "-0.1° must not be snapped away")
+        precondition(WBDisplayEngine.normalizeRotation(360.0) == 0.0)
+        precondition(WBDisplayEngine.normalizeRotation(-360.0) == 0.0)
+        precondition(WBDisplayEngine.normalizeRotation(270.0) == -90.0)
+        precondition(WBDisplayEngine.normalizeRotation(-270.0) == 90.0)
+        precondition(WBDisplayEngine.normalizeRotation(185.3) == -174.7)
+        precondition(WBDisplayEngine.normalizeRotation(-185.3) == 174.7)
+        precondition(WBDisplayEngine.normalizeRotation(180.0) == 180.0)
+        precondition(WBDisplayEngine.normalizeRotation(-180.0) == -180.0)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: 0.0) == 0)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: 90.0) == 1)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: 180.0) == 2)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: -180.0) == 2)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: -90.0) == 3)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: 127.6) == nil)
+        precondition(WBDisplayEngine.exactQuarterTurns(for: -0.1) == nil)
+
+        // 0b. Oversized rotated bounding box detection (P0-1)
+        precondition(WBDisplayEngine.validatedRotatedSize(width: 16_384, height: 512, rotationDegrees: 30.0) == nil)
+        let wide90 = WBDisplayEngine.validatedRotatedSize(width: 16_384, height: 512, rotationDegrees: 90.0)
+        precondition(wide90?.width == 512 && wide90?.height == 16_384)
+
+        // 1. Exact 90° CW / 180° / -180° / -90° lossless permutation on 3x2 grid:
+        // [A=100, B=200, C=300]
+        // [D=400, E=500, F=600]
+        let src: [UInt16] = [100, 200, 300, 400, 500, 600]
+        let r90 = WBDisplayEngine.rotatedRawPixels(width: 3, height: 2, pixels: src, rotationDegrees: 90, borderFill: 0)
+        precondition(r90.width == 2 && r90.height == 3 && r90.pixels == [400, 100, 500, 200, 600, 300], "90° CW mismatch: \(r90.pixels)")
+        let r180 = WBDisplayEngine.rotatedRawPixels(width: 3, height: 2, pixels: src, rotationDegrees: 180, borderFill: 0)
+        let rNeg180 = WBDisplayEngine.rotatedRawPixels(width: 3, height: 2, pixels: src, rotationDegrees: -180, borderFill: 0)
+        precondition(r180.width == 3 && r180.height == 2 && r180.pixels == [600, 500, 400, 300, 200, 100], "180° mismatch")
+        precondition(rNeg180.pixels == r180.pixels, "-180° and +180° must match")
+        let r270 = WBDisplayEngine.rotatedRawPixels(width: 3, height: 2, pixels: src, rotationDegrees: -90, borderFill: 0)
+        precondition(r270.width == 2 && r270.height == 3 && r270.pixels == [300, 600, 200, 500, 100, 400], "-90° CW mismatch")
+
+        // Verify sourceCoordinate matches lossless permutation at every pixel
+        for dy in 0..<r90.height {
+            for dx in 0..<r90.width {
+                let sc = WBDisplayEngine.sourceCoordinate(displayX: dx, displayY: dy, width: 3, height: 2, rotationDegrees: 90)!
+                precondition(src[sc.y * 3 + sc.x] == r90.pixels[dy * r90.width + dx])
+            }
+        }
+
+        // 2. Arbitrary full-circle free rotation with border-median fill and wrap-around equivalence
+        let w = 24, h = 16
+        var blot = [UInt16](repeating: 58_000, count: w * h)
+        for y in 7...8 {
+            for x in 6..<18 { blot[y * w + x] = 8_000 } // centered 2 px dark protein band symmetric around srcCy = 7.5
+        }
+        let median = WBDisplayEngine.computeBorderMedian(width: w, height: h, pixels: blot)
+        precondition(median == 58_000, "Border median mismatch: \(median)")
+
+        let rot127 = WBDisplayEngine.rotatedRawPixels(width: w, height: h, pixels: blot, rotationDegrees: 127.6, borderFill: median)
+        let rotWrap = WBDisplayEngine.rotatedRawPixels(width: w, height: h, pixels: blot, rotationDegrees: -232.4, borderFill: median)
+        precondition(rot127.width == rotWrap.width && rot127.height == rotWrap.height)
+        precondition(rot127.pixels == rotWrap.pixels, "127.6° and -232.4° must produce identical pixels")
+        // Exposed corner must match border median seamlessly (not 0 or 65535)
+        precondition(rot127.pixels[0] == 58_000, "Exposed corner did not use border median fill")
+        precondition(WBDisplayEngine.sourceCoordinate(displayX: 0, displayY: 0, width: w, height: h, rotationDegrees: 127.6) == nil)
+        // Center band pixel must stay dark and map back inside the band via sourceCoordinate
+        let cx = rot127.width / 2
+        let cy = rot127.height / 2
+        precondition(rot127.pixels[cy * rot127.width + cx] < 35_000, "Center band lost after arbitrary rotation")
+        let mappedCenter = WBDisplayEngine.sourceCoordinate(displayX: cx, displayY: cy, width: w, height: h, rotationDegrees: 127.6)!
+        precondition(blot[mappedCenter.y * w + mappedCenter.x] == 8_000, "sourceCoordinate missed center band at 127.6°")
+
+        // 3. Project persistence (.openwb rotDeg + legacy rot90/rotFine compatibility), Save Copy, TIFF16, PNG Merge, SCN, and untouched Raw TIFF16
+        let page = DecodedRasterPage(width: w, height: h, pixels: blot, bits: 16, label: "")
+        var frame = WBFileLoader.makeFrame(
+            page: page, displayName: "Actin.tif", sourceName: "Actin.tif",
+            sourceURL: nil, sourceHash: nil, container: nil, archive: nil, channelIndex: 0
+        )
+        frame.lo = 0
+        frame.hi = 65_535
+        frame.rotationDegrees = 127.6
+        precondition(frame.totalRotationDegrees == 127.6 && !frame.isLosslessRotation)
+        frame.lanes = [WBLane(x: 2, end: Double(frame.displayWidth - 2), name: "L1", sample: "WT")]
+
+        // Pack & unpack project preserves rawPixels untouched + arbitrary free rotation + lanes + v4 version
+        frame.laneAnchor = WBLaneAnchor(width: w, lanes: [WBLane(x: 4, end: 20, name: "L1", sample: "WT")])
+        let proj = try WBProjectCodec.pack(frames: [frame])
+        let projJSON = try JSONSerialization.jsonObject(with: proj) as! [String: Any]
+        precondition((projJSON["version"] as? Int) == 4, "Rotated project must use version 4")
+        let unpacked = try WBProjectCodec.unpack(bytes: proj, remainingDecodedBytes: 50_000_000).frames[0]
+        precondition(unpacked.width == w && unpacked.height == h && unpacked.rawPixels == blot)
+        precondition(unpacked.rotationDegrees == 127.6)
+        precondition(unpacked.displayWidth == frame.displayWidth && unpacked.displayHeight == frame.displayHeight)
+        precondition(unpacked.lanes.count == 1 && unpacked.lanes[0].name == "L1")
+        precondition(unpacked.laneAnchor?.width == w && unpacked.laneAnchor?.lanes.first?.x == 4)
+
+        // P2-5: Signed -180° survives project pack/unpack without jumping to +180°
+        var neg180Frame = frame
+        neg180Frame.rotationDegrees = -180.0
+        neg180Frame.lanes = []
+        neg180Frame.laneAnchor = nil
+        let neg180Unpacked = try WBProjectCodec.unpack(bytes: try WBProjectCodec.pack(frames: [neg180Frame]), remainingDecodedBytes: 50_000_000).frames[0]
+        precondition(neg180Unpacked.rotationDegrees == -180.0, "Signed -180° drifted to \(neg180Unpacked.rotationDegrees)")
+
+        // P1-1: Unrotated project stays version 2 for backward compatibility
+        var plainFrame = frame
+        plainFrame.rotationDegrees = 0.0
+        plainFrame.lanes = []
+        plainFrame.laneAnchor = nil
+        let plainJSON = try JSONSerialization.jsonObject(with: try WBProjectCodec.pack(frames: [plainFrame])) as! [String: Any]
+        precondition((plainJSON["version"] as? Int) == 2, "Unrotated project should remain version 2")
+
+        // Backward compatibility: unpack legacy rot90 + rotFine fields, and reject fractional/boolean JSON (P2-6)
+        if var root = try JSONSerialization.jsonObject(with: proj) as? [String: Any],
+           var rawFrames = root["frames"] as? [[String: Any]], !rawFrames.isEmpty {
+            rawFrames[0].removeValue(forKey: "rotDeg")
+            rawFrames[0].removeValue(forKey: "laneAnchor")
+            rawFrames[0]["rot90"] = 1
+            rawFrames[0]["rotFine"] = 5.5
+            rawFrames[0]["lanes"] = []
+            root["version"] = 2
+            root["frames"] = rawFrames
+            let legacyProj = try JSONSerialization.data(withJSONObject: root)
+            let legacyUnpacked = try WBProjectCodec.unpack(bytes: legacyProj, remainingDecodedBytes: 50_000_000).frames[0]
+            precondition(legacyUnpacked.rotationDegrees == 95.5, "Legacy rot90/rotFine failed to unpack: \(legacyUnpacked.rotationDegrees)")
+
+            rawFrames[0]["rot90"] = 1.9
+            root["frames"] = rawFrames
+            var rejectedFrac = false
+            do { _ = try WBProjectCodec.unpack(bytes: try JSONSerialization.data(withJSONObject: root), remainingDecodedBytes: 50_000_000) } catch { rejectedFrac = true }
+            precondition(rejectedFrac, "Fractional rot90=1.9 must be rejected")
+
+            rawFrames[0]["rot90"] = 1
+            rawFrames[0]["lo"] = true
+            root["frames"] = rawFrames
+            var rejectedBool = false
+            do { _ = try WBProjectCodec.unpack(bytes: try JSONSerialization.data(withJSONObject: root), remainingDecodedBytes: 50_000_000) } catch { rejectedBool = true }
+            precondition(rejectedBool, "Boolean numeric field lo=true must be rejected")
+        }
+
+        // P2-4: Rotated thumbnail matches rotated aspect ratio (vertical when wide blot rotated 90°)
+        let rectPage = DecodedRasterPage(width: 40, height: 10, pixels: [UInt16](repeating: 30_000, count: 400), bits: 16, label: "")
+        var rectFrame = WBFileLoader.makeFrame(
+            page: rectPage, displayName: "rect.tif", sourceName: "rect.tif",
+            sourceURL: nil, sourceHash: nil, container: nil, archive: nil, channelIndex: 0
+        )
+        rectFrame.rotationDegrees = 90.0
+        let thumb90 = WBDisplayEngine.renderThumbnail(rectFrame, maxSide: 96)!
+        precondition(thumb90.height > thumb90.width, "Rotated 90° thumbnail kept unrotated landscape ratio")
+
+        // P1-5: ZIP resident archive bytes must be counted in workspaceBytes and enforced against budget
+        let tinyPNG = try RasterCodec.writePNG(width: 2, height: 2, pixels: [100, 200, 300, 400], bits: 16, markDerived: false)
+        let bigPad = Data(repeating: 0x41, count: 2 * 1024 * 1024)
+        let paddedZip = buildSimpleZip([("blot.png", tinyPNG), ("notes.bin", bigPad)])
+        let loadedZip = try WBFileLoader.load(bytes: paddedZip, fileName: "padded.zip")
+        precondition(WBFileLoader.workspaceBytes(loadedZip.frames) >= paddedZip.count, "ZIP raw bytes omitted from workspaceBytes")
+        var rejectedZipBudget = false
+        do { _ = try WBFileLoader.load(bytes: paddedZip, fileName: "padded.zip", remainingDecodedBytes: paddedZip.count - 1) } catch { rejectedZipBudget = true }
+        precondition(rejectedZipBudget, "Oversized ZIP bypassed remainingDecodedBytes budget")
+
+        // P1-2: Legacy FCZ project with EXIF Orientation 2 must fail closed instead of silently mirroring under old lanes
+        let pngOri2 = injectPNGExifOrientation(tinyPNG, orientation: 2)
+        let fczRunXML = Data("<run><image><file>raw.png</file></image></run>".utf8)
+        let fczAnalysisXML = Data("<analysis><image_size><x>2</x><y>2</y></image_size><image><file_name>raw.png</file_name><black>0</black><white>65535</white><gamma>1</gamma><invert>False</invert></image></analysis>".utf8)
+        let fczOri2 = buildSimpleZip([("raw.png", pngOri2), ("run.xml", fczRunXML), ("analysis.xml", fczAnalysisXML)])
+        let directFCZ = try FCZCodec.read(bytes: fczOri2, verifyLegacyChannels: false)
+        precondition(directFCZ.count == 1 && directFCZ[0].pixels == [200, 100, 400, 300], "Direct FCZ EXIF orientation 2 failed")
+        var legacyOriRejected = false
+        do { _ = try FCZCodec.read(bytes: fczOri2, verifyLegacyChannels: true) } catch { legacyOriRejected = true }
+        precondition(legacyOriRejected, "Legacy FCZ project with EXIF orientation 2 must fail closed")
+
+        // Preview bundle returns rotated image, unrotated base image, and border fill byte
+        let bundle = WBDisplayEngine.renderFramePreviewBundle(frame, includeUnrotated: true)
+        precondition(bundle.image?.width == frame.displayWidth && bundle.image?.height == frame.displayHeight)
+        precondition(bundle.unrotated?.width == w && bundle.unrotated?.height == h)
+
+        // Save Copy exports rotated dimensions
+        let copyBytes = try WBExporter.encodeSaveCopy(frame: frame)
+        let copyDecoded = try RasterCodec.decodeTIFF(copyBytes)[0]
+        precondition(copyDecoded.width == frame.displayWidth && copyDecoded.height == frame.displayHeight)
+        precondition(copyDecoded.isDerived)
+
+        // Merge PNG, TIFF8, & TIFF16 export rotated dimensions + footer
+        var mergeOpts = WBExportOptions()
+        mergeOpts.isMerge = true
+        mergeOpts.format = .png
+        let (_, mergePNG) = try WBExporter.encodeSingle(frame: frame, options: mergeOpts)
+        let decPNG = try RasterCodec.decodePNG(mergePNG)
+        precondition(decPNG.width == frame.displayWidth && decPNG.height > frame.displayHeight)
+
+        mergeOpts.format = .tiff8
+        let (_, mergeTiff8) = try WBExporter.encodeSingle(frame: frame, options: mergeOpts)
+        let decTiff8 = try RasterCodec.decodeTIFF(mergeTiff8)[0]
+        precondition(decTiff8.width == frame.displayWidth && decTiff8.height > frame.displayHeight)
+
+        mergeOpts.format = .tiff16
+        let (_, mergeTiff) = try WBExporter.encodeSingle(frame: frame, options: mergeOpts)
+        let decTiff = try RasterCodec.decodeTIFF(mergeTiff)[0]
+        precondition(decTiff.width == frame.displayWidth && decTiff.height > frame.displayHeight)
+
+        // Derived SCN exports rotated dimensions + records rotation & version in provenance
+        var scnOpts = WBExportOptions()
+        scnOpts.format = .derivedSCN
+        let (_, scnBytes) = try WBExporter.encodeSingle(frame: frame, options: scnOpts)
+        let decSCN = try ExposureCodec.read(bytes: scnBytes, fileName: "rot.scn")[0]
+        precondition(decSCN.width == frame.displayWidth && decSCN.height == frame.displayHeight)
+        let scnText = String(decoding: scnBytes, as: UTF8.self)
+        precondition(scnText.contains("\"bilinear16\"") && scnText.contains("127.6") && scnText.contains(WBAppVersion.current))
+
+        // Raw 16-bit TIFF keeps original unrotated sensor pixels untouched
+        var rawOpts = WBExportOptions()
+        rawOpts.format = .rawTIFF16
+        let (_, rawTiff) = try WBExporter.encodeSingle(frame: frame, options: rawOpts)
+        let decRaw = try RasterCodec.decodeTIFF(rawTiff)[0]
+        precondition(decRaw.width == w && decRaw.height == h && decRaw.pixels == blot)
+
+        // renderFrame(original: true) returns original unrotated size; renderFrame(original: false) returns rotated size
+        let origCG = WBDisplayEngine.renderFrame(frame, original: true)!
+        let rotCG = WBDisplayEngine.renderFrame(frame, original: false)!
+        precondition(origCG.width == w && origCG.height == h)
+        precondition(rotCG.width == frame.displayWidth && rotCG.height == frame.displayHeight)
+    }
+
+    static func injectPNGExifOrientation(_ png: Data, orientation: UInt16) -> Data {
+        // Minimal little-endian TIFF header with single IFD entry for Orientation (tag 0x0112, type SHORT=3, count=1)
+        var exif = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+        exif.appendUInt16LE(1)
+        exif.appendUInt16LE(0x0112)
+        exif.appendUInt16LE(3)
+        exif.appendUInt32LE(1)
+        exif.appendUInt16LE(orientation)
+        exif.appendUInt16LE(0)
+        exif.appendUInt32LE(0)
+
+        var chunk = Data()
+        var lenBE = UInt32(exif.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { chunk.append(contentsOf: $0) }
+        let typeBytes = Data("eXIf".utf8)
+        chunk.append(typeBytes)
+        chunk.append(exif)
+        var crc = ZlibCodec.crc32(typeBytes + exif).bigEndian
+        withUnsafeBytes(of: &crc) { chunk.append(contentsOf: $0) }
+
+        // Insert right after 8-byte signature + 25-byte IHDR chunk (offset 33)
+        var out = Data()
+        out.append(png.prefix(33))
+        out.append(chunk)
+        out.append(png.dropFirst(33))
+        return out
+    }
 
     static func buildSimpleZip(_ items: [(String, Data)]) -> Data {
         var locals = Data()

@@ -12,12 +12,19 @@ struct CanvasWorkspaceView: View {
             topControlBar
             if let frame = state.activeFrame {
                 BlotStageView(state: state, frame: frame)
+                    .id(frame.id)
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
                             .allowsHitTesting(false)
                     )
+                    .overlay(alignment: .top) {
+                        if !state.isComparingOriginal && (state.activeTool == .rotate || state.isAdjustingRotation) {
+                            rotationHUD(frame: frame)
+                                .padding(.top, 14)
+                        }
+                    }
                     .overlay(alignment: .bottom) {
                         floatingHUD(frame: frame)
                             .padding(.bottom, 14)
@@ -31,7 +38,7 @@ struct CanvasWorkspaceView: View {
     }
 
     private var topControlBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Picker("工具模式", selection: Binding(
                 get: { state.activeTool },
                 set: { next in
@@ -49,9 +56,31 @@ struct CanvasWorkspaceView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.large)
-            .frame(width: 248)
+            .frame(minWidth: 232, idealWidth: 268, maxWidth: 280)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                Button {
+                    state.rotateLeft90()
+                } label: {
+                    Label("左转 90°", systemImage: "rotate.left")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .help("向左旋转 90° (⌘L)")
+
+                Button {
+                    state.rotateRight90()
+                } label: {
+                    Label("右转 90°", systemImage: "rotate.right")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .help("向右旋转 90° (⌘R)")
+            }
 
             Button {
                 state.toggleInvert()
@@ -66,6 +95,35 @@ struct CanvasWorkspaceView: View {
             CompareOriginalButton(isComparing: $state.isComparingOriginal)
         }
         .frame(minHeight: 52)
+    }
+
+    private func rotationHUD(frame: WBFrame) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "crop.rotate")
+                .foregroundStyle(Color.accentColor)
+            Text(frame.formattedTotalRotation)
+                .font(.callout.weight(.semibold).monospacedDigit())
+                .frame(minWidth: 48, alignment: .center)
+            if frame.isRotated && !state.isAdjustingRotation {
+                Divider().frame(height: 14)
+                Button("归零") {
+                    state.resetRotation()
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                .foregroundStyle(Color.accentColor)
+            }
+            if state.activeTool == .rotate && !state.isAdjustingRotation {
+                Divider().frame(height: 14)
+                Text("拖动任意位置自由旋转 · ⇧ 15° 吸附")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .workspaceHUD()
     }
 
     private func floatingHUD(frame: WBFrame) -> some View {
@@ -86,7 +144,7 @@ struct CanvasWorkspaceView: View {
                 Toggle(isOn: Binding(
                     get: { frame.marker?.show ?? false },
                     set: { show in
-                        state.mutateActive(recordHistory: true) { $0.marker?.show = show }
+                        state.mutateActive { $0.marker?.show = show }
                     }
                 )) {
                     Label("Marker", systemImage: "ruler")
@@ -111,7 +169,7 @@ struct CanvasWorkspaceView: View {
                     state.resetViewportToFit()
                 }
             } label: {
-                Text(state.isFitting ? "适应" : "\(Int((state.zoomScale * 100).rounded()))%")
+                Text(state.isFitting ? "适应" : Double(state.zoomScale).formatted(.percent.precision(.fractionLength(state.zoomScale < 0.01 ? 2 : 0))))
                     .monospacedDigit()
                     .frame(minWidth: 42)
             }
@@ -143,7 +201,7 @@ struct CanvasWorkspaceView: View {
                         .background(Color.orange.opacity(0.16), in: Capsule())
                         .foregroundStyle(.orange)
                 }
-                Text("\(frame.formatLabel) · \(frame.width) × \(frame.height) px · \(frame.bits) 位灰度")
+                Text("\(frame.formatLabel) · \(frame.displayWidth) × \(frame.displayHeight) px · \(frame.bits) 位灰度\(frame.isRotated ? " · 旋转 \(frame.formattedTotalRotation)" : "")")
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -215,34 +273,81 @@ private struct BlotStageView: View {
 
     private enum DragKind {
         case pan(startOffset: CGSize)
-        case marker(startX: Double, startY: Double, before: WBUndoSnapshot)
+        case freeRotate(center: CGPoint, lastPointerAngle: Double?, accumulatedDegrees: Double)
+        case marker(startX: Double, startY: Double)
         case newLane(startImgX: Double, currentImgX: Double)
-        case resizeLaneLeft(laneID: UUID, origX: Double, origEnd: Double, before: WBUndoSnapshot)
-        case resizeLaneRight(laneID: UUID, origX: Double, origEnd: Double, before: WBUndoSnapshot)
-        case moveLane(laneID: UUID, origX: Double, origEnd: Double, before: WBUndoSnapshot)
+        case resizeLaneLeft(laneID: UUID, origX: Double, origEnd: Double)
+        case resizeLaneRight(laneID: UUID, origX: Double, origEnd: Double)
+        case moveLane(laneID: UUID, origX: Double, origEnd: Double)
     }
 
     @State private var activeDrag: DragKind? = nil
+    @State private var dragRotationToken: Int? = nil
+    @State private var trackpadRotateAccum: Double? = nil
+    @State private var trackpadRotationToken: Int? = nil
 
     var body: some View {
         GeometryReader { geo in
             let viewport = geo.size
-            let scale = state.effectiveDisplayScale(frame: frame, viewport: viewport)
-            let imgW = CGFloat(frame.width) * scale
-            let imgH = CGFloat(frame.height) * scale
+            let comparing = state.isComparingOriginal
+            let stageW = comparing ? frame.width : frame.displayWidth
+            let stageH = comparing ? frame.height : frame.displayHeight
+            let scale = state.effectiveDisplayScale(frame: frame, viewport: viewport, original: comparing)
+            let imgW = CGFloat(stageW) * scale
+            let imgH = CGFloat(stageH) * scale
             let originX = (viewport.width - imgW) / 2 + state.panOffset.width
             let originY = (viewport.height - imgH) / 2 + state.panOffset.height
             let imageRect = CGRect(x: originX, y: originY, width: imgW, height: imgH)
+            let exactImageReady = !comparing &&
+                !state.isAdjustingRotation &&
+                state.activeImageSignature == state.frameDisplayKey(for: frame) &&
+                state.activeCGImage != nil
+            let livePreviewReady = !comparing &&
+                state.activeUnrotatedSignature == state.frameUnrotatedKey(for: frame) &&
+                state.activeUnrotatedCGImage != nil
 
             ZStack(alignment: .topLeading) {
                 // Neutral scientific canvas surface adapting cleanly to Light/Dark appearance
                 Color(white: colorScheme == .dark ? 0.11 : 0.94)
 
-                // Blot paper shadow & rendered image
-                if let cg = state.activeCGImage {
+                // Blot paper shadow & rendered image (exact 16-bit resampled at rest; 120 FPS GPU preview while rotating)
+                if comparing {
+                    if state.activeImageSignature == "original:\(frame.id.uuidString)", let cg = state.activeCGImage {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .interpolation(scale >= 3.0 ? .none : .high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: imgW, height: imgH)
+                            .background(Color.white)
+                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 2)
+                            .position(x: imageRect.midX, y: imageRect.midY)
+                    }
+                } else if exactImageReady, let cg = state.activeCGImage {
                     Image(decorative: cg, scale: 1.0)
                         .resizable()
                         .interpolation(scale >= 3.0 ? .none : .high)
+                        .frame(width: imgW, height: imgH)
+                        .background(state.activeBorderFillColor)
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 2)
+                        .position(x: imageRect.midX, y: imageRect.midY)
+                } else if livePreviewReady, let baseCG = state.activeUnrotatedCGImage {
+                    ZStack {
+                        state.activeBorderFillColor
+                        Image(decorative: baseCG, scale: 1.0)
+                            .resizable()
+                            .interpolation(scale >= 3.0 ? .none : .high)
+                            .frame(width: CGFloat(frame.width) * scale, height: CGFloat(frame.height) * scale)
+                            .rotationEffect(.degrees(frame.rotationDegrees))
+                    }
+                    .frame(width: imgW, height: imgH)
+                    .clipped()
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 2)
+                    .position(x: imageRect.midX, y: imageRect.midY)
+                } else if let cg = state.activeCGImage {
+                    Image(decorative: cg, scale: 1.0)
+                        .resizable()
+                        .interpolation(scale >= 3.0 ? .none : .high)
+                        .aspectRatio(contentMode: .fit)
                         .frame(width: imgW, height: imgH)
                         .background(Color.white)
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 2)
@@ -306,14 +411,118 @@ private struct BlotStageView: View {
                         }
                         .frame(width: imgW, height: imgH)
                         .allowsHitTesting(false)
+
+                        // Straightening alignment guide grid shown in Rotate mode or while dragging rotation controls
+                        if state.isAdjustingRotation || state.activeTool == .rotate {
+                            let strength: Double = state.isAdjustingRotation ? 1.0 : 0.45
+                            Canvas { ctx, size in
+                                let divisions = 8
+                                var regular = Path()
+                                for i in 1..<divisions where i != divisions / 2 {
+                                    let x = size.width * CGFloat(i) / CGFloat(divisions)
+                                    let y = size.height * CGFloat(i) / CGFloat(divisions)
+                                    regular.move(to: CGPoint(x: x, y: 0))
+                                    regular.addLine(to: CGPoint(x: x, y: size.height))
+                                    regular.move(to: CGPoint(x: 0, y: y))
+                                    regular.addLine(to: CGPoint(x: size.width, y: y))
+                                }
+                                var center = Path()
+                                center.move(to: CGPoint(x: size.width / 2, y: 0))
+                                center.addLine(to: CGPoint(x: size.width / 2, y: size.height))
+                                center.move(to: CGPoint(x: 0, y: size.height / 2))
+                                center.addLine(to: CGPoint(x: size.width, y: size.height / 2))
+
+                                ctx.stroke(regular, with: .color(.black.opacity(0.28 * strength)), lineWidth: 2.0)
+                                ctx.stroke(regular, with: .color(.white.opacity(0.65 * strength)), lineWidth: 0.8)
+                                ctx.stroke(center, with: .color(.black.opacity(0.35 * strength)), lineWidth: 2.4)
+                                ctx.stroke(center, with: .color(.accentColor.opacity(0.9 * strength)), lineWidth: 1.2)
+                            }
+                            .frame(width: imgW, height: imgH)
+                            .allowsHitTesting(false)
+                        }
                     }
                     .frame(width: imgW, height: imgH, alignment: .topLeading)
                     .clipped()
                     .offset(x: originX, y: originY)
                     .allowsHitTesting(false)
+
+                    // Interactive protractor compass overlay in Rotate mode (unclipped so narrow blots stay easy to steer)
+                    if state.activeTool == .rotate {
+                        let center = CGPoint(x: imageRect.midX, y: imageRect.midY)
+                        let radius = min(max(54, min(imgW, imgH) * 0.42), min(viewport.width, viewport.height) * 0.36)
+                        let deg = frame.rotationDegrees
+                        let active = state.isAdjustingRotation
+                        Canvas { ctx, _ in
+                            let circleRect = CGRect(
+                                x: center.x - radius,
+                                y: center.y - radius,
+                                width: radius * 2,
+                                height: radius * 2
+                            )
+                            let ring = Path(ellipseIn: circleRect)
+                            ctx.stroke(ring, with: .color(.black.opacity(active ? 0.36 : 0.24)), lineWidth: 3.0)
+                            ctx.stroke(ring, with: .color(.white.opacity(active ? 0.85 : 0.65)), lineWidth: 1.2)
+
+                            // 15° tick marks around the perimeter (major ticks at 0°/90°/180°/-90°)
+                            var minorTicks = Path()
+                            var majorTicks = Path()
+                            for step in 0..<24 {
+                                let a = (Double(step) * 15.0 - 90.0) * .pi / 180.0
+                                let isMajor = (step % 6 == 0)
+                                let inner = radius - (isMajor ? 9.0 : 5.0)
+                                let p0 = CGPoint(x: center.x + CGFloat(cos(a)) * inner, y: center.y + CGFloat(sin(a)) * inner)
+                                let p1 = CGPoint(x: center.x + CGFloat(cos(a)) * radius, y: center.y + CGFloat(sin(a)) * radius)
+                                if isMajor {
+                                    majorTicks.move(to: p0)
+                                    majorTicks.addLine(to: p1)
+                                } else {
+                                    minorTicks.move(to: p0)
+                                    minorTicks.addLine(to: p1)
+                                }
+                            }
+                            ctx.stroke(minorTicks, with: .color(.black.opacity(0.32)), lineWidth: 2.0)
+                            ctx.stroke(minorTicks, with: .color(.white.opacity(0.70)), lineWidth: 1.0)
+                            ctx.stroke(majorTicks, with: .color(.black.opacity(0.45)), lineWidth: 2.6)
+                            ctx.stroke(majorTicks, with: .color(.white.opacity(0.95)), lineWidth: 1.4)
+
+                            // Accent arc from 0° (12 o'clock) to current rotation angle
+                            if abs(deg) > 0.05 {
+                                var arc = Path()
+                                arc.addArc(
+                                    center: center,
+                                    radius: radius,
+                                    startAngle: .degrees(-90),
+                                    endAngle: .degrees(deg - 90),
+                                    clockwise: deg < 0
+                                )
+                                ctx.stroke(arc, with: .color(.accentColor.opacity(0.95)), lineWidth: 2.5)
+                            }
+
+                            // Center pivot marker
+                            let pivot = Path(ellipseIn: CGRect(x: center.x - 4, y: center.y - 4, width: 8, height: 8))
+                            ctx.fill(pivot, with: .color(.accentColor))
+                            ctx.stroke(pivot, with: .color(.white), lineWidth: 1.5)
+
+                            // Draggable angle indicator knob on the ring (0° at 12 o'clock)
+                            let rad = (deg - 90.0) * .pi / 180.0
+                            let knobPt = CGPoint(x: center.x + CGFloat(cos(rad)) * radius, y: center.y + CGFloat(sin(rad)) * radius)
+                            var ray = Path()
+                            ray.move(to: center)
+                            ray.addLine(to: knobPt)
+                            ctx.stroke(ray, with: .color(.accentColor.opacity(active ? 0.85 : 0.45)), style: StrokeStyle(lineWidth: 1.4, dash: [4, 4]))
+
+                            let knobR: CGFloat = active ? 8.5 : 7.0
+                            let knobRect = CGRect(x: knobPt.x - knobR, y: knobPt.y - knobR, width: knobR * 2, height: knobR * 2)
+                            let knobPath = Path(ellipseIn: knobRect)
+                            ctx.fill(knobPath, with: .color(.accentColor))
+                            ctx.stroke(knobPath, with: .color(.white), lineWidth: 2.0)
+                        }
+                        .frame(width: viewport.width, height: viewport.height)
+                        .allowsHitTesting(false)
+                    }
                 }
 
-                // Native scroll-wheel & pinch-to-zoom event layer
+                // Native scroll-wheel, pinch-to-zoom, and two-finger trackpad rotation event layer
                 StageInputCapture(
                     onScrollZoom: { deltaY, point in
                         let clamped = min(120, max(-120, deltaY))
@@ -323,17 +532,108 @@ private struct BlotStageView: View {
                     onMagnify: { magnification, point in
                         let factor = max(0.5, min(2.0, 1.0 + magnification))
                         state.zoomAround(factor: factor, anchor: point, viewportSize: viewport)
+                    },
+                    onRotateGesture: { deltaCW, phase in
+                        guard state.activeTool == .rotate, !state.isComparingOriginal, !state.isBusy else {
+                            if let tok = trackpadRotationToken {
+                                trackpadRotationToken = nil
+                                trackpadRotateAccum = nil
+                                state.endRotationDrag(sessionToken: tok)
+                            }
+                            return false
+                        }
+                        switch phase {
+                        case .began:
+                            let token = state.beginRotationDrag()
+                            trackpadRotationToken = token
+                            trackpadRotateAccum = frame.rotationDegrees + deltaCW
+                            let shift = NSEvent.modifierFlags.contains(.shift)
+                            let target = shift ? (trackpadRotateAccum! / 15.0).rounded() * 15.0 : trackpadRotateAccum!
+                            state.setRotation(target, continuous: true, sessionToken: token)
+                        case .changed:
+                            if let tok = trackpadRotationToken {
+                                guard state.isActiveRotationSession(tok) else {
+                                    trackpadRotationToken = nil
+                                    trackpadRotateAccum = nil
+                                    return false
+                                }
+                            } else {
+                                let token = state.beginRotationDrag()
+                                trackpadRotationToken = token
+                                trackpadRotateAccum = frame.rotationDegrees
+                            }
+                            guard let tok = trackpadRotationToken else { return false }
+                            let next = (trackpadRotateAccum ?? frame.rotationDegrees) + deltaCW
+                            trackpadRotateAccum = next
+                            let shift = NSEvent.modifierFlags.contains(.shift)
+                            let target = shift ? (next / 15.0).rounded() * 15.0 : next
+                            state.setRotation(target, continuous: true, sessionToken: tok)
+                        case .ended, .cancelled:
+                            guard let tok = trackpadRotationToken else { return false }
+                            trackpadRotationToken = nil
+                            let accum = trackpadRotateAccum
+                            trackpadRotateAccum = nil
+                            guard state.isActiveRotationSession(tok) else { return false }
+                            if let cur = accum, abs(deltaCW) > 1e-6 {
+                                let next = cur + deltaCW
+                                let shift = NSEvent.modifierFlags.contains(.shift)
+                                let target = shift ? (next / 15.0).rounded() * 15.0 : next
+                                state.setRotation(target, continuous: true, sessionToken: tok)
+                            }
+                            state.endRotationDrag(sessionToken: tok)
+                        default:
+                            break
+                        }
+                        return true
                     }
                 )
             }
             .contentShape(Rectangle())
+            .onChange(of: viewport, initial: true) { _, size in
+                state.viewportSize = size
+            }
+            .onChange(of: state.isBusy) { _, busy in
+                if busy { cancelActiveInteraction() }
+            }
+            .onChange(of: state.activeTool) { _, tool in
+                if tool != .rotate { cancelRotationInteractionIfNeeded() }
+            }
+            .onChange(of: state.isComparingOriginal) { _, comparing in
+                if comparing { cancelRotationInteractionIfNeeded() }
+            }
+            .onChange(of: state.isAdjustingRotation) { _, adjusting in
+                if !adjusting {
+                    if case .freeRotate = activeDrag { activeDrag = nil }
+                    dragRotationToken = nil
+                    trackpadRotateAccum = nil
+                    trackpadRotationToken = nil
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                cancelRotationInteractionIfNeeded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                cancelRotationInteractionIfNeeded()
+            }
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let pt):
-                    let ix = Int(floor((pt.x - originX) / max(0.0001, scale)))
-                    let iy = Int(floor((pt.y - originY) / max(0.0001, scale)))
-                    if ix >= 0, ix < frame.width, iy >= 0, iy < frame.height {
-                        state.hoverReadout = (ix, iy, frame.rawPixels[iy * frame.width + ix])
+                    let ix = Int(floor((pt.x - originX) / scale))
+                    let iy = Int(floor((pt.y - originY) / scale))
+                    if comparing {
+                        if ix >= 0, ix < frame.width, iy >= 0, iy < frame.height {
+                            state.hoverReadout = (ix, iy, frame.rawPixels[iy * frame.width + ix])
+                        } else {
+                            state.hoverReadout = nil
+                        }
+                    } else if let src = WBDisplayEngine.sourceCoordinate(
+                        displayX: ix,
+                        displayY: iy,
+                        width: frame.width,
+                        height: frame.height,
+                        rotationDegrees: frame.rotationDegrees
+                    ) {
+                        state.hoverReadout = (ix, iy, frame.rawPixels[src.y * frame.width + src.x])
                     } else {
                         state.hoverReadout = nil
                     }
@@ -347,16 +647,33 @@ private struct BlotStageView: View {
                         guard !state.isComparingOriginal else { return }
                         if activeDrag == nil {
                             startDrag(at: value.startLocation, imageRect: imageRect, scale: scale)
+                            if let drag = activeDrag {
+                                if case .freeRotate = drag {
+                                    dragRotationToken = state.beginRotationDrag()
+                                } else {
+                                    state.beginContinuousEdit()
+                                }
+                            }
                         }
                         continueDrag(value: value, imageRect: imageRect, scale: scale)
                     }
-                    .onEnded { value in
-                        finishDrag(value: value, imageRect: imageRect, scale: scale)
+                    .onEnded { _ in
+                        finishDrag()
                     }
             )
             .focusable()
             .focusEffectDisabled()
             .onKeyPress(phases: .down) { press in
+                if state.activeTool == .rotate {
+                    let step: Double = press.modifiers.contains(.option)
+                        ? 5.0
+                        : (press.modifiers.contains(.shift) ? 1.0 : 0.1)
+                    switch press.key {
+                    case .leftArrow: state.rotateBy(-step); return .handled
+                    case .rightArrow: state.rotateBy(step); return .handled
+                    default: return .ignored
+                    }
+                }
                 guard state.activeTool == .marker, frame.marker != nil else { return .ignored }
                 let step: Double = press.modifiers.contains(.shift) ? 10.0 : 1.0
                 switch press.key {
@@ -370,8 +687,32 @@ private struct BlotStageView: View {
         }
     }
 
+    private func cancelActiveInteraction() {
+        let rotToken = dragRotationToken ?? trackpadRotationToken
+        activeDrag = nil
+        dragRotationToken = nil
+        trackpadRotateAccum = nil
+        trackpadRotationToken = nil
+        if let rotToken {
+            state.endRotationDrag(sessionToken: rotToken)
+        } else {
+            state.endContinuousEdit()
+        }
+    }
+
+    private func cancelRotationInteractionIfNeeded() {
+        let rotToken = dragRotationToken ?? trackpadRotationToken
+        if case .freeRotate = activeDrag { activeDrag = nil }
+        dragRotationToken = nil
+        trackpadRotateAccum = nil
+        trackpadRotationToken = nil
+        if let rotToken {
+            state.endRotationDrag(sessionToken: rotToken)
+        }
+    }
+
     private func startDrag(at pt: CGPoint, imageRect: CGRect, scale: CGFloat) {
-        let imgX = Double((pt.x - imageRect.minX) / max(0.0001, scale))
+        let imgX = Double((pt.x - imageRect.minX) / scale)
         switch state.activeTool {
         case .browse:
             if state.isFitting {
@@ -379,6 +720,12 @@ private struct BlotStageView: View {
                 state.isFitting = false
             }
             activeDrag = .pan(startOffset: state.panOffset)
+        case .rotate:
+            let center = CGPoint(x: imageRect.midX, y: imageRect.midY)
+            let dx = Double(pt.x - center.x)
+            let dy = Double(pt.y - center.y)
+            let initAngle: Double? = hypot(dx, dy) >= 12.0 ? atan2(dy, dx) : nil
+            activeDrag = .freeRotate(center: center, lastPointerAngle: initAngle, accumulatedDegrees: frame.rotationDegrees)
         case .marker:
             guard let m = frame.marker else {
                 if state.isFitting {
@@ -388,25 +735,25 @@ private struct BlotStageView: View {
                 activeDrag = .pan(startOffset: state.panOffset)
                 return
             }
-            activeDrag = .marker(startX: m.x, startY: m.y, before: frame.snapshot())
+            activeDrag = .marker(startX: m.x, startY: m.y)
         case .lane:
-            guard imgX >= 0 && imgX <= Double(frame.width) else { return }
-            let tol = Double(6.0 / max(0.0001, scale))
+            guard imgX >= 0 && imgX <= Double(frame.displayWidth) else { return }
+            let tol = Double(6.0 / scale)
             for lane in frame.lanes {
                 if abs(lane.x - imgX) <= tol {
                     state.selectedLaneID = lane.id
-                    activeDrag = .resizeLaneLeft(laneID: lane.id, origX: lane.x, origEnd: lane.end, before: frame.snapshot())
+                    activeDrag = .resizeLaneLeft(laneID: lane.id, origX: lane.x, origEnd: lane.end)
                     return
                 }
                 if abs(lane.end - imgX) <= tol {
                     state.selectedLaneID = lane.id
-                    activeDrag = .resizeLaneRight(laneID: lane.id, origX: lane.x, origEnd: lane.end, before: frame.snapshot())
+                    activeDrag = .resizeLaneRight(laneID: lane.id, origX: lane.x, origEnd: lane.end)
                     return
                 }
             }
             if let hit = frame.lanes.first(where: { imgX >= $0.x && imgX <= $0.end }) {
                 state.selectedLaneID = hit.id
-                activeDrag = .moveLane(laneID: hit.id, origX: hit.x, origEnd: hit.end, before: frame.snapshot())
+                activeDrag = .moveLane(laneID: hit.id, origX: hit.x, origEnd: hit.end)
                 return
             }
             state.selectedLaneID = nil
@@ -416,8 +763,8 @@ private struct BlotStageView: View {
 
     private func continueDrag(value: DragGesture.Value, imageRect: CGRect, scale: CGFloat) {
         guard let drag = activeDrag else { return }
-        let dxImg = Double(value.translation.width / max(0.0001, scale))
-        let dyImg = Double(value.translation.height / max(0.0001, scale))
+        let dxImg = Double(value.translation.width / scale)
+        let dyImg = Double(value.translation.height / scale)
 
         switch drag {
         case .pan(let startOffset):
@@ -426,85 +773,106 @@ private struct BlotStageView: View {
                 width: startOffset.width + value.translation.width,
                 height: startOffset.height + value.translation.height
             )
-        case .marker(let sx, let sy, _):
-            state.mutateActive(recordHistory: false) { f in
+        case .freeRotate(let center, let lastPointerAngle, let accumulatedDegrees):
+            guard let tok = dragRotationToken, state.isActiveRotationSession(tok) else {
+                activeDrag = nil
+                dragRotationToken = nil
+                return
+            }
+            let dx = Double(value.location.x - center.x)
+            let dy = Double(value.location.y - center.y)
+            guard hypot(dx, dy) >= 10.0 else { return }
+            let curAngle = atan2(dy, dx)
+            guard let prevAngle = lastPointerAngle else {
+                activeDrag = .freeRotate(center: center, lastPointerAngle: curAngle, accumulatedDegrees: accumulatedDegrees)
+                return
+            }
+            var deltaRad = curAngle - prevAngle
+            if deltaRad > .pi { deltaRad -= 2.0 * .pi }
+            if deltaRad < -.pi { deltaRad += 2.0 * .pi }
+            let nextAccum = accumulatedDegrees + deltaRad * 180.0 / .pi
+            activeDrag = .freeRotate(center: center, lastPointerAngle: curAngle, accumulatedDegrees: nextAccum)
+            let shiftDown = NSEvent.modifierFlags.contains(.shift)
+            let target = shiftDown ? (nextAccum / 15.0).rounded() * 15.0 : nextAccum
+            state.setRotation(target, continuous: true, sessionToken: tok)
+        case .marker(let sx, let sy):
+            state.mutateActive(continuous: true) { f in
                 guard var m = f.marker else { return }
                 m.x = min(1e7, max(-1e7, sx + dxImg))
                 m.y = min(1e7, max(-1e7, sy + dyImg))
                 m.show = true
                 f.marker = m
+                f.markerAnchor = nil
             }
         case .newLane(let startX, _):
-            let curX = Double((value.location.x - imageRect.minX) / max(0.0001, scale))
-            let clamped = min(Double(frame.width), max(0, curX))
+            let curX = Double((value.location.x - imageRect.minX) / scale)
+            let clamped = min(Double(frame.displayWidth), max(0, curX))
             activeDrag = .newLane(startImgX: startX, currentImgX: clamped)
-        case .resizeLaneLeft(let laneID, let origX, let origEnd, _):
-            state.mutateActive(recordHistory: false) { f in
+        case .resizeLaneLeft(let laneID, let origX, let origEnd):
+            state.mutateActive(continuous: true) { f in
                 if let idx = f.lanes.firstIndex(where: { $0.id == laneID }) {
-                    f.lanes[idx].x = min(origEnd - 2, max(0, (origX + dxImg).rounded()))
+                    f.lanes[idx].x = max(0, min(origEnd - 2, (origX + dxImg).rounded()))
+                    f.laneAnchor = nil
                 }
             }
-        case .resizeLaneRight(let laneID, let origX, let origEnd, _):
-            state.mutateActive(recordHistory: false) { f in
+        case .resizeLaneRight(let laneID, let origX, let origEnd):
+            state.mutateActive(continuous: true) { f in
                 if let idx = f.lanes.firstIndex(where: { $0.id == laneID }) {
-                    f.lanes[idx].end = min(Double(f.width), max(origX + 2, (origEnd + dxImg).rounded()))
+                    f.lanes[idx].end = min(Double(f.displayWidth), max(origX + 2, (origEnd + dxImg).rounded()))
+                    f.laneAnchor = nil
                 }
             }
-        case .moveLane(let laneID, let origX, let origEnd, _):
+        case .moveLane(let laneID, let origX, let origEnd):
             let width = origEnd - origX
-            state.mutateActive(recordHistory: false) { f in
+            state.mutateActive(continuous: true) { f in
                 if let idx = f.lanes.firstIndex(where: { $0.id == laneID }) {
-                    let nx = min(Double(f.width) - width, max(0, (origX + dxImg).rounded()))
+                    let nx = min(Double(f.displayWidth) - width, max(0, (origX + dxImg).rounded()))
                     f.lanes[idx].x = nx
                     f.lanes[idx].end = nx + width
+                    f.laneAnchor = nil
                 }
             }
         }
     }
 
-    private func finishDrag(value: DragGesture.Value, imageRect: CGRect, scale: CGFloat) {
+    private func finishDrag() {
         guard let drag = activeDrag else { return }
         activeDrag = nil
         switch drag {
-        case .pan:
-            break
-        case .marker(let sx, let sy, let before):
-            if let m = state.activeFrame?.marker, (m.x != sx || m.y != sy) {
-                commitPreDragSnapshot(before)
-            }
+        case .freeRotate:
+            let tok = dragRotationToken
+            dragRotationToken = nil
+            state.endRotationDrag(sessionToken: tok)
+        case .pan, .marker:
+            state.endContinuousEdit()
         case .newLane(let startX, let curX):
+            state.endContinuousEdit()
             state.addLane(x0: startX, x1: curX)
-        case .resizeLaneLeft(let laneID, let origX, let origEnd, let before),
-             .resizeLaneRight(let laneID, let origX, let origEnd, let before),
-             .moveLane(let laneID, let origX, let origEnd, let before):
-            if let l = state.activeFrame?.lanes.first(where: { $0.id == laneID }),
-               (l.x != origX || l.end != origEnd) {
-                commitPreDragSnapshot(before)
-                state.sortLanesKeepingSelection()
-            }
+        case .resizeLaneLeft, .resizeLaneRight, .moveLane:
+            state.endContinuousEdit()
+            state.sortLanesKeepingSelection()
         }
-    }
-
-    private func commitPreDragSnapshot(_ before: WBUndoSnapshot) {
-        state.commitPreDragSnapshot(before)
     }
 }
 
-/// Captures macOS scroll-wheel zoom and trackpad pinch gestures cleanly via a window-scoped local monitor.
+/// Captures macOS scroll-wheel zoom, trackpad pinch, and two-finger trackpad rotation cleanly via a window-scoped monitor.
 private struct StageInputCapture: NSViewRepresentable {
     let onScrollZoom: (Double, CGPoint) -> Void
     let onMagnify: (CGFloat, CGPoint) -> Void
+    let onRotateGesture: (Double, NSEvent.Phase) -> Bool
 
     func makeNSView(context: Context) -> CaptureNSView {
         let v = CaptureNSView()
         v.onScrollZoom = onScrollZoom
         v.onMagnify = onMagnify
+        v.onRotateGesture = onRotateGesture
         return v
     }
 
     func updateNSView(_ nsView: CaptureNSView, context: Context) {
         nsView.onScrollZoom = onScrollZoom
         nsView.onMagnify = onMagnify
+        nsView.onRotateGesture = onRotateGesture
     }
 
     static func dismantleNSView(_ nsView: CaptureNSView, coordinator: ()) {
@@ -514,6 +882,8 @@ private struct StageInputCapture: NSViewRepresentable {
     final class CaptureNSView: NSView {
         var onScrollZoom: ((Double, CGPoint) -> Void)?
         var onMagnify: ((CGFloat, CGPoint) -> Void)?
+        var onRotateGesture: ((Double, NSEvent.Phase) -> Bool)?
+        private var isTrackpadRotating = false
         private nonisolated(unsafe) var monitor: Any?
 
         override func hitTest(_ point: NSPoint) -> NSView? {
@@ -524,10 +894,25 @@ private struct StageInputCapture: NSViewRepresentable {
             super.viewDidMoveToWindow()
             removeMonitor()
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .rotate]) { [weak self] event in
                 guard let self, let win = self.window, event.window === win else { return event }
                 let local = self.convert(event.locationInWindow, from: nil)
-                guard self.bounds.contains(local) else { return event }
+                let inside = self.bounds.contains(local)
+                if event.type == .rotate {
+                    guard inside || self.isTrackpadRotating else { return event }
+                    // AppKit NSEvent.rotation is positive counterclockwise; negate for clockwise degrees.
+                    let handled = self.onRotateGesture?(-Double(event.rotation), event.phase) == true
+                    if !handled || event.phase == .ended || event.phase == .cancelled {
+                        self.isTrackpadRotating = false
+                    } else {
+                        self.isTrackpadRotating = true
+                    }
+                    return handled ? nil : event
+                }
+                guard inside else { return event }
+                if self.isTrackpadRotating {
+                    return nil // Prevent incidental zoom while an active trackpad rotation is in progress
+                }
                 let pt = CGPoint(x: local.x, y: self.bounds.height - local.y)
                 if event.type == .scrollWheel {
                     let dy = event.hasPreciseScrollingDeltas ? Double(event.scrollingDeltaY) : Double(event.deltaY) * 18.0

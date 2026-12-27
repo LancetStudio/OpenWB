@@ -26,6 +26,17 @@ enum ZipArchive {
     static let maxBundleExpandedBytes = 512 * 1024 * 1024
     static let maxEntries = 4096
     static let maxReadFiles = 512
+    static let maxAdditions = 128
+
+    static func bundleLimitMessage(sourceFiles: Int, results: Int) -> String? {
+        if results > maxAdditions {
+            return "每次最多打包 \(maxAdditions) 张结果图，请减少图像数量或单独导出。"
+        }
+        if sourceFiles + results > maxReadFiles {
+            return "原图和结果图合计超过 \(maxReadFiles) 个文件，打包后无法重新打开，请单独导出。"
+        }
+        return nil
+    }
 
     private static let gb18030Encoding: String.Encoding = {
         let cf = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
@@ -42,19 +53,19 @@ enum ZipArchive {
         throw WBError.invalidData("无法可靠识别 ZIP 文件名，请先在访达中解压。")
     }
 
+    private static func sourcePath(_ name: String) -> String {
+        var path = name.replacingOccurrences(of: "\\", with: "/")
+        while path.hasPrefix("./") && path.count > 2 { path.removeFirst(2) }
+        return path
+    }
+
     /// Normalize paths case-insensitively (NFC + uppercased) for collision checks,
     /// while refusing drive prefixes, control chars, traversal, and trailing dots/spaces.
     static func normalizedPathKey(_ rawName: String, allowSourceForm: Bool = false) throws -> String {
         guard !rawName.isEmpty, rawName.count <= 4096 else {
             throw WBError.invalidData("ZIP 中含有不安全的文件路径或链接，已停止处理。")
         }
-        var path = rawName.precomposedStringWithCanonicalMapping.uppercased()
-        if allowSourceForm {
-            path = path.replacingOccurrences(of: "\\", with: "/")
-            while path.hasPrefix("./") && path.count > 2 {
-                path.removeFirst(2)
-            }
-        }
+        let path = (allowSourceForm ? sourcePath(rawName) : rawName).precomposedStringWithCanonicalMapping.uppercased()
         for scalar in path.unicodeScalars {
             let v = scalar.value
             if v <= 0x1F || v == 0x7F || scalar == ":" || scalar == "\\" {
@@ -74,11 +85,7 @@ enum ZipArchive {
     }
 
     private static func filterEntry(rawName: Data, utf8Flag: Bool, mode: ZipReadMode) throws -> (name: String, path: String)? {
-        var path = try decodeName(rawName, utf8Flag: utf8Flag)
-        path = path.replacingOccurrences(of: "\\", with: "/")
-        while path.hasPrefix("./") && path.count > 2 {
-            path.removeFirst(2)
-        }
+        let path = sourcePath(try decodeName(rawName, utf8Flag: utf8Flag))
         if path.hasPrefix("/") { return nil }
         for scalar in path.unicodeScalars {
             if scalar.value <= 0x1F || scalar.value == 0x7F { return nil }
@@ -339,6 +346,8 @@ enum ZipArchive {
         let directory: Data
         let comment: Data
         let count: Int
+        let imageCount: Int
+        let imageBytes: Int
         var extents: [SourceExtent]
     }
 
@@ -375,6 +384,8 @@ enum ZipArchive {
         extents.reserveCapacity(count)
         var pos = offset
         var expanded = 0
+        var imageCount = 0
+        var imageBytes = 0
 
         for _ in 0..<count {
             let c = pos
@@ -423,6 +434,10 @@ enum ZipArchive {
             guard end <= offset else { throw WBError.invalidData("ZIP 数据越界。") }
 
             let rawName = bytes.subdata(in: (c + 46)..<extraAt)
+            if try filterEntry(rawName: rawName, utf8Flag: flags & 0x0800 != 0, mode: .general) != nil {
+                imageCount += 1
+                imageBytes += size
+            }
             guard bytes.subdata(in: (local + 30)..<localExtra) == rawName else {
                 throw WBError.invalidData("ZIP 文件名不一致。")
             }
@@ -490,6 +505,8 @@ enum ZipArchive {
             directory: bytes.subdata(in: offset..<eocd),
             comment: bytes.subdata(in: (eocd + 22)..<bytes.count),
             count: count,
+            imageCount: imageCount,
+            imageBytes: imageBytes,
             extents: extents
         )
     }
@@ -547,7 +564,8 @@ enum ZipArchive {
     static func bundleResults(
         sourceZip: Data,
         additions: [ZipAddition],
-        fczPresentation: [String: Data]? = nil
+        fczPresentation: [String: Data]? = nil,
+        importedSource: WBZipSource? = nil
     ) throws -> Data {
         guard !additions.isEmpty else { throw WBError.invalidData("没有可打包的结果。") }
         var taken = Set<String>()
@@ -581,7 +599,7 @@ enum ZipArchive {
                     if isDir && (name == "./" || name == ".\\") { continue }
                     let key = try normalizedPathKey(isDir ? String(name.dropLast()) : name, allowSourceForm: true)
                     guard var target = targets[key] else { continue }
-                    guard name == target.path,
+                    guard !isDir, sourcePath(name) == target.path,
                           ext.names.count == 1,
                           !target.found,
                           ext.method == 0 || ext.method == 8,
@@ -602,13 +620,43 @@ enum ZipArchive {
         }
 
         let totalCount = source.count + additions.count
-        guard additions.count <= 128, totalCount <= maxEntries else {
+        guard additions.count <= maxAdditions, totalCount <= maxEntries else {
             throw WBError.limitExceeded("压缩包条目过多，请分批导出。")
+        }
+        // FCZ uses a separate entry filter and verifies the reconstructed archive on readback.
+        if fczPresentation == nil {
+            if let message = bundleLimitMessage(sourceFiles: source.imageCount, results: additions.count) {
+                throw WBError.limitExceeded(message)
+            }
+            // File counts alone cannot account for multi-page TIFF or multi-channel instruments.
+            // Reuse the original import's totals even if some workspace frames have been closed.
+            let archive: WBZipSource?
+            if let importedSource, !importedSource.needsFullRecount, importedSource.bytes == sourceZip {
+                archive = importedSource
+            } else if source.imageCount > 0 {
+                archive = try WBFileLoader.load(bytes: sourceZip, fileName: "source.zip").frames.first?.archive
+            } else {
+                archive = nil
+            }
+            if let message = archive?.bundleLimitMessage(results: additions.count) { throw WBError.limitExceeded(message) }
+            var budget = WBFileLoader.maxSharedDecodedBytes - (archive?.decodedBytes ?? 0)
+            let resultLimit = WBError.limitExceeded("压缩包重新打开时无法载入全部结果图，请单独导出。")
+            for item in additions {
+                let result: WBImportResult
+                do {
+                    result = try WBFileLoader.load(bytes: item.bytes, fileName: item.name, allowArchive: false,
+                                                   remainingDecodedBytes: budget)
+                } catch WBError.limitExceeded {
+                    throw resultLimit
+                }
+                budget -= WBFileLoader.workspaceBytes(result.frames) + item.bytes.count
+                guard result.frames.count == 1, budget >= 0 else { throw resultLimit }
+            }
         }
 
         var middle = newLocalSize
         var dirSize = source.directory.count
-        var addTotal = 0
+        var addTotal = fczPresentation == nil ? source.imageBytes : 0
         var prepared: [(name: Data, bytes: Data)] = []
         prepared.reserveCapacity(additions.count)
         for item in additions {

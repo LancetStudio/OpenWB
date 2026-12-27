@@ -1,5 +1,26 @@
 import Foundation
 
+/// Parse only the embedded document. Never follow DTD or external entity references.
+struct InstrumentXML {
+    let document: XMLDocument
+
+    init(_ xml: String) throws {
+        guard xml.range(of: #"<!DOCTYPE|<!ENTITY"#, options: [.regularExpression, .caseInsensitive]) == nil,
+              !xml.contains("\0"),
+              let parsed = try? XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever, .nodePreserveWhitespace]),
+              parsed.rootElement() != nil, parsed.dtd == nil else {
+            throw WBError.invalidData("仪器文件中的 XML 无效或包含外部引用。")
+        }
+        document = parsed
+    }
+
+    func elements(_ name: String) throws -> [XMLElement] {
+        // Only fixed tag names supplied by the decoders are used in this query.
+        let path = "//*[translate(local-name(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='\(name)']"
+        return try document.nodes(forXPath: path).compactMap { $0 as? XMLElement }
+    }
+}
+
 /// Bio-Rad Image Lab (SCN / MSCN), Quantity One (1SC), CLX readers and derived SCN writer.
 enum ExposureCodec {
     static let maxFileBytes = 384 * 1024 * 1024
@@ -21,6 +42,7 @@ enum ExposureCodec {
     private struct ParseMetadata {
         var derived = false
         var ambiguous = false
+        var displayBaked = false
     }
 
     private static let trailerPrefix = Data("\nOpen WB DERIVED\n".utf8)
@@ -109,7 +131,9 @@ enum ExposureCodec {
                 pixels: pixels,
                 bits: plane.bits,
                 label: label,
+                windowRange: metadata.displayBaked && planes.count == 1 ? (0, 65_535) : nil,
                 isDerived: metadata.derived,
+                isNativeGray16: plane.bits == 16 && !metadata.ambiguous,
                 displayInverted: plane.displayInverted
             )
         }
@@ -292,12 +316,27 @@ enum ExposureCodec {
                         metadata.derived = true
                     }
                     if desc == "itemheadertag" {
-                        if let c = firstRegexCapture(in: xml, pattern: #"<channel_count>\s*(\d+)\s*</channel_count>"#),
-                           let n = Int(c) {
+                        let item = try InstrumentXML(xml)
+                        if let value = try item.elements("channel_count").first?.stringValue,
+                           let n = Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
                             expectedChannels = n
                         }
-                    } else if desc == "imageheader" || (desc.isEmpty && xml.range(of: #"<size_pix\b"#, options: [.regularExpression, .caseInsensitive]) != nil) {
-                        infos.append(try parseScanInfo(xml))
+                        // A display record is present only when the writer applied the LUT to the samples.
+                        let provenance = try item.elements("openwbprovenance") + item.elements("magicwbprovenance")
+                        if provenance.count == 1, let history = provenance.first?.stringValue,
+                           let record = try? JSONSerialization.jsonObject(with: Data(history.utf8)) as? [String: Any],
+                           record["status"] as? String == "DERIVED",
+                           let channels = record["channels"] as? [[String: Any]], channels.count == 1,
+                           channels[0]["display"] is [String: Any] {
+                            metadata.displayBaked = true
+                        }
+                    } else if desc == "imageheader" || desc.isEmpty {
+                        let info = try InstrumentXML(xml)
+                        let sizes = try info.elements("size_pix")
+                        if desc == "imageheader" || !sizes.isEmpty {
+                            guard sizes.count == 1 else { throw malformed() }
+                            infos.append(try parseScanInfo(info, size: sizes[0]))
+                        }
                     }
                 }
             }
@@ -328,7 +367,11 @@ enum ExposureCodec {
 
         let topHeaders = try readHeaders()
         let initialText = String(decoding: bytes.subdata(in: 0..<pos), as: UTF8.self)
-        if topHeaders["x-magic-wb-derived"] != nil || initialText.contains(derivedBadge) {
+        let derivedHeader = ["x-open-wb-derived", "x-magic-wb-derived"].contains { key in
+            guard let value = topHeaders[key]?.lowercased() else { return false }
+            return !["0", "false", "no"].contains(value)
+        }
+        if derivedHeader || initialText.contains(derivedBadge) || initialText.contains(legacyDerivedBadge) {
             metadata.derived = true
         }
         guard let topMime = topHeaders["content-type"], topMime.lowercased().hasPrefix("multipart/") else {
@@ -341,25 +384,22 @@ enum ExposureCodec {
         return planes
     }
 
-    private static func parseScanInfo(_ xml: String) throws -> (width: Int, height: Int, label: String, displayInverted: Bool?) {
-        let sizeTag = firstRegexMatch(in: xml, pattern: #"<size_pix\b[^>]*>"#) ?? ""
-        guard let wStr = firstRegexCapture(in: sizeTag, pattern: #"\bwidth\s*=\s*["'](\d+)["']"#),
-              let hStr = firstRegexCapture(in: sizeTag, pattern: #"\bheight\s*=\s*["'](\d+)["']"#),
-              let w = Int(wStr), let h = Int(hStr), w > 0, h > 0
-        else {
+    private static func parseScanInfo(_ xml: InstrumentXML, size: XMLElement) throws -> (width: Int, height: Int, label: String, displayInverted: Bool?) {
+        func attribute(_ key: String, of node: XMLElement?) -> String? {
+            node?.attributes?.first { $0.localName?.lowercased() == key }?.stringValue
+        }
+        guard let w = attribute("width", of: size).flatMap(Int.init),
+              let h = attribute("height", of: size).flatMap(Int.init), w > 0, h > 0 else {
             throw WBError.invalidData("SCN 缺少有效的像素尺寸。")
         }
-        if let endian = firstRegexCapture(in: xml, pattern: #"<endian>\s*([^<]*)</endian>"#)?.trimmingCharacters(in: .whitespaces),
+        if let endian = try xml.elements("endian").first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
            !endian.isEmpty, endian.lowercased() != "little" {
             throw WBError.unsupported("仅支持小端字节序的 SCN 图像。")
         }
-        let appTag = firstRegexMatch(in: xml, pattern: #"<application\b[^>]*>"#) ?? ""
-        let rawLabel = firstRegexCapture(in: appTag, pattern: #"\bvalue\s*=\s*["']([^"'<>]{1,72})["']"#) ?? ""
-        let label = rawLabel
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let zeroIs = firstRegexCapture(in: xml, pattern: #"<image\b[^>]*\bzero_is\s*=\s*["'](white|black)["']"#)
-        let inverted = zeroIs.map { $0.lowercased() == "white" }
+        let rawLabel = attribute("value", of: try xml.elements("application").first) ?? ""
+        let label = String(rawLabel.prefix(72)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let zeroIs = attribute("zero_is", of: try xml.elements("image").first)?.lowercased()
+        let inverted = zeroIs == "white" ? true : (zeroIs == "black" ? false : nil)
         return (w, h, label, inverted)
     }
 
@@ -567,7 +607,8 @@ enum ExposureCodec {
         sourceHash: String?,
         sourceDerived: Bool,
         inverted: Bool,
-        displayParameters: (black: Int, white: Int, midtone: Int, inverted: Bool)?
+        displayParameters: (black: Int, white: Int, midtone: Int, inverted: Bool)?,
+        rotationDegrees: Double = 0.0
     ) throws -> Data {
         guard w > 0, h > 0, w <= 65_536, h <= 65_536, w * h <= maxTotalPixels, pixels.count == w * h else {
             throw WBError.invalidData("SCN 导出需要尺寸一致的单帧 16 位灰度图。")
@@ -605,9 +646,18 @@ enum ExposureCodec {
                 "inverted": dp.inverted,
             ] as [String: Any]
         }
+        let rotDeg = WBDisplayEngine.normalizeRotation(rotationDegrees)
+        if rotDeg != 0.0 {
+            let canon = rotDeg == -180.0 ? 180.0 : rotDeg
+            channelDict["rotation"] = [
+                "degrees": NSDecimalNumber(string: String(format: "%.1f", canon)),
+                "resampling": WBDisplayEngine.exactQuarterTurns(for: rotDeg) != nil ? "lossless" : "bilinear16",
+            ] as [String: Any]
+        }
 
+        let appVer = WBAppVersion.current
         var provenance: [String: Any] = [
-            "software": "Open WB 2.0",
+            "software": "Open WB \(appVer)",
             "status": "DERIVED",
             "processingLabel": derivedBadge,
             "createdAt": stamp,
@@ -626,7 +676,7 @@ enum ExposureCodec {
         guard history.utf8.count <= 1024 * 1024 else { throw WBError.limitExceeded("SCN 转换记录过大。") }
 
         let escapedSource = xmlEscape(leaf)
-        let author = "<FileAuthoringInfo><applicationName>Open WB</applicationName><version>2.0</version></FileAuthoringInfo>"
+        let author = "<FileAuthoringInfo><applicationName>Open WB</applicationName><version>\(xmlEscape(appVer))</version></FileAuthoringInfo>"
         let origin = "<document_id>\(docID)</document_id>\n<processing_date>\(stamp)</processing_date>\n<description>\(derivedBadge) conversion</description>\n"
 
         let itemXML = Data("""
@@ -714,6 +764,7 @@ enum ExposureCodec {
         let verified = try read(bytes: out, fileName: "derived.scn")
         guard verified.count == 1,
               verified[0].isDerived,
+              (verified[0].windowRange != nil) == (displayParameters != nil),
               verified[0].width == w,
               verified[0].height == h,
               verified[0].pixels == pixels
@@ -744,13 +795,6 @@ enum ExposureCodec {
             }
         }
         return out
-    }
-
-    static func firstRegexMatch(in text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-        let ns = text as NSString
-        guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        return ns.substring(with: m.range)
     }
 
     static func firstRegexCapture(in text: String, pattern: String) -> String? {

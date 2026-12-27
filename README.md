@@ -6,7 +6,7 @@ OpenWB 用于在 Mac 上离线查看与整理 Western Blot 原始曝光图，支
 
 ## 下载与安装
 
-[下载 OpenWB 2.0.0（通用 DMG）](https://github.com/LancetStudio/OpenWB/releases/download/v2.0.0/OpenWB-2.0.0-macOS-universal-unsigned.dmg) · [SHA-256 校验值](https://github.com/LancetStudio/OpenWB/releases/download/v2.0.0/SHA256SUMS.txt)
+[下载 OpenWB 2.1.0（通用 DMG）](https://github.com/LancetStudio/OpenWB/releases/download/v2.1.0/OpenWB-2.1.0-macOS-universal-unsigned.dmg) · [SHA-256 校验值](https://github.com/LancetStudio/OpenWB/releases/download/v2.1.0/SHA256SUMS.txt)
 
 **GitHub 版**免费开放全部功能，无试用期、无内购。打开 DMG 后将 `OpenWB` 拖入“应用程序”。此版本仅作本地签名，未使用 Apple 开发者证书，也未经公证，macOS 可能会在首次打开时提示安全限制。请核对下载来源与 SHA-256 校验值，并参阅 [Apple 的安全提示](https://support.apple.com/zh-cn/102445)。
 
@@ -17,7 +17,8 @@ The GitHub build is free, MIT-licensed, and compiled with no StoreKit dependency
 ## 主要功能
 
 - **多格式原生离线读取**：原生解析 FluorChem E (`.fcz`)、Bio-Rad Image Lab (`.scn` / `.mscn`)、Quantity One (`.1sc`)、试验性 `.clx`、8/16 位多页 TIFF、8/16 位 PNG、JPEG/BMP/WebP、ZIP 压缩包、`.openwb` 项目文件，并兼容读取旧版 `.magicwb` 项目。
-- **纯全局无损显示**：128 段对数灰度直方图、黑场/白场窗口、全局均匀中间调曲线、反相显示、一键自动色阶、重置显示与「按住查看原图」对比；完全移除局部加深与减淡笔刷，原始像素数据不可变。
+- **纯全局无损显示与自适应色阶**：按图像灰度分布占比自适应伸缩的 128 段对数直方图与黑场/白场滑杆（低曝光化学发光图暗部精细展开）、全局均匀中间调曲线、反相显示、一键自动色阶、重置显示与「按住查看原图」对比；完全移除局部加深与减淡笔刷，原始像素数据不可变。
+- **360° 非破坏性自由旋转**：支持画布任意位置拖拽自由旋转、触控板双指扭转（旋转模式）、检查器 360° 旋钮与 `−180° ~ +180°` 全范围滑杆、方向键 `0.1°` 微调及实时水平对齐参考线；`±90° / 180°` 自动走无损像素置换，任意角度基于不可变 16 位原始像素单次双线性重采样并以膜边界中位灰度无缝补边。
 - **Marker 对照对齐**：导入任意可见光或预染 Marker 图像，支持画布拖拽、方向键像素微调（按住 `⇧` 步进 10 px）、缩放、不透明度与一键居中重置。
 - **泳道标注与条带表**：在画布直接拖出泳道框、拖动边线微调宽度或整体移动，右侧结构化条带表实时同步编号、条带名称与样本信息，支持完整撤销与重做（`⌘Z` / `⇧⌘Z`）。
 - **严谨派生导出与原件保护**：
