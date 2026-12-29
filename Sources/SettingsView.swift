@@ -61,7 +61,7 @@ struct OpenWBSettingsView: View {
                 }
                 #else
                 WorkspaceCard("发行渠道") {
-                    settingRow("版本渠道", "GitHub 开源免费版（MIT License）")
+                    settingRow("版本渠道", "GitHub 开源免费版（GPLv3）")
                     settingRow("开发者证书", "本地签名（无 Apple 开发者证书与公证）")
                 }
                 #endif

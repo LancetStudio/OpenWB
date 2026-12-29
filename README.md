@@ -12,7 +12,7 @@ OpenWB 用于在 Mac 上离线查看与整理 Western Blot 原始曝光图，支
 
 **Mac App Store 版**通过 Apple 正式签名与 StoreKit 验证购买。确认领取试用后可使用全部功能 72 小时，到期不自动扣费；中国大陆定价为一次性买断 ¥38（其他地区以当地商店显示为准），无需订阅，已购用户可随时恢复购买。两种版本均在本机离线处理图像。
 
-The GitHub build is free, MIT-licensed, and compiled with no StoreKit dependency, Developer ID certificate, or notarization. The separate Mac App Store build (`com.siweili.product0003`) uses a 72-hour free trial and a one-time lifetime purchase with no subscription.
+The GitHub build is free, licensed under GPL-3.0-only, and compiled with no StoreKit dependency, Developer ID certificate, or notarization. The separate Mac App Store build (`com.siweili.product0003`) is distributed by Lancet Studio as sole copyright holder and uses a 72-hour free trial and a one-time lifetime purchase with no subscription.
 
 ## 主要功能
 
@@ -66,4 +66,6 @@ build/VerifyStore
 
 ## License
 
-[MIT License](LICENSE)
+[GNU General Public License v3.0 (`GPL-3.0-only`)](LICENSE)
+
+Copyright © 2026 Lancet Studio. The official Mac App Store release is distributed separately by Lancet Studio as sole copyright holder. By submitting a pull request or contribution, you agree that Lancet Studio may include and distribute your contribution under both GPL-3.0-only and the official App Store release terms.
