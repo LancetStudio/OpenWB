@@ -623,6 +623,31 @@ enum ZipArchive {
         guard additions.count <= maxAdditions, totalCount <= maxEntries else {
             throw WBError.limitExceeded("压缩包条目过多，请分批导出。")
         }
+
+        var middle = newLocalSize
+        var dirSize = source.directory.count
+        var addTotal = fczPresentation == nil ? source.imageBytes : 0
+        var addedPayloadTotal = 0
+        var prepared: [(name: Data, bytes: Data)] = []
+        prepared.reserveCapacity(additions.count)
+        for item in additions {
+            let nameBytes = try uniqueResultPath(item.name, taken: &taken)
+            addTotal += item.bytes.count
+            addedPayloadTotal += item.bytes.count
+            guard item.bytes.count <= maxEntryExpandedBytes, addTotal <= maxTotalExpandedBytes else {
+                throw WBError.limitExceeded("导出内容过大，请分批导出。")
+            }
+            middle += 30 + nameBytes.count + item.bytes.count
+            dirSize += 46 + nameBytes.count
+            prepared.append((nameBytes, item.bytes))
+        }
+
+        let eocdPos = middle + dirSize
+        let finalLength = eocdPos + 22 + source.comment.count
+        guard finalLength <= maxArchiveBytes else {
+            throw WBError.limitExceeded("打包后的压缩包超过 384 MiB，请分批导出。")
+        }
+
         // FCZ uses a separate entry filter and verifies the reconstructed archive on readback.
         if fczPresentation == nil {
             if let message = bundleLimitMessage(sourceFiles: source.imageCount, results: additions.count) {
@@ -639,8 +664,11 @@ enum ZipArchive {
                 archive = nil
             }
             if let message = archive?.bundleLimitMessage(results: additions.count) { throw WBError.limitExceeded(message) }
-            var budget = WBFileLoader.maxSharedDecodedBytes - (archive?.decodedBytes ?? 0)
+            let baseBytes = archive?.decodedBytes ?? sourceZip.count
+            let zipGrowthOverhead = max(0, (finalLength - sourceZip.count) - addedPayloadTotal)
+            var budget = WBFileLoader.maxSharedDecodedBytes - baseBytes - zipGrowthOverhead
             let resultLimit = WBError.limitExceeded("压缩包重新打开时无法载入全部结果图，请单独导出。")
+            guard budget >= 0 else { throw resultLimit }
             for item in additions {
                 let result: WBImportResult
                 do {
@@ -654,32 +682,11 @@ enum ZipArchive {
             }
         }
 
-        var middle = newLocalSize
-        var dirSize = source.directory.count
-        var addTotal = fczPresentation == nil ? source.imageBytes : 0
-        var prepared: [(name: Data, bytes: Data)] = []
-        prepared.reserveCapacity(additions.count)
-        for item in additions {
-            let nameBytes = try uniqueResultPath(item.name, taken: &taken)
-            addTotal += item.bytes.count
-            guard item.bytes.count <= maxEntryExpandedBytes, addTotal <= maxTotalExpandedBytes else {
-                throw WBError.limitExceeded("导出内容过大，请分批导出。")
-            }
-            middle += 30 + nameBytes.count + item.bytes.count
-            dirSize += 46 + nameBytes.count
-            prepared.append((nameBytes, item.bytes))
-        }
-
-        let eocdPos = middle + dirSize
-        let finalLength = eocdPos + 22 + source.comment.count
-        guard finalLength <= maxArchiveBytes else {
-            throw WBError.limitExceeded("打包后的压缩包超过 384 MiB，请分批导出。")
-        }
-
         let cal = Calendar(identifier: .gregorian)
         let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: Date())
         let dosTime = UInt16(((comps.hour ?? 0) << 11) | ((comps.minute ?? 0) << 5) | ((comps.second ?? 0) >> 1))
-        let dosDate = UInt16((max(0, (comps.year ?? 2026) - 1980) << 9) | ((comps.month ?? 1) << 5) | (comps.day ?? 1))
+        let dosYear = min(max(0, (comps.year ?? 2026) - 1980), 127)
+        let dosDate = UInt16((dosYear << 9) | ((comps.month ?? 1) << 5) | (comps.day ?? 1))
 
         var out = Data(count: finalLength)
         out.replaceSubrange(middle..<(middle + source.directory.count), with: source.directory)

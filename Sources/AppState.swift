@@ -385,13 +385,14 @@ final class AppState: ObservableObject {
         cancelRotationSession(rerender: false)
         recordUndo(at: idx)
         let oldSize = frames[idx].displaySize
+        let oldRotation = frames[idx].rotationDegrees
         frames[idx].lo = initD.lo
         frames[idx].hi = initD.hi
         frames[idx].displayInverted = initD.inv
         frames[idx].midtone = initD.midtone
         frames[idx].useCalibration = initD.useCalibration
         frames[idx].rotationDegrees = 0.0
-        reconcileGeometry(at: idx, fallbackSize: oldSize)
+        reconcileGeometry(at: idx, fallbackSize: oldSize, fallbackRotation: oldRotation)
         scheduleRender(debounceMs: 0)
         refreshThumbnail(for: frames[idx])
         showBanner("已恢复导入时的默认显示参数")
@@ -448,7 +449,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func projectGeometry(for f: inout WBFrame, fallbackSize: (width: Int, height: Int)) {
+    private func projectGeometry(for f: inout WBFrame, fallbackSize: (width: Int, height: Int), fallbackRotation: Double) {
         let newSize = f.displaySize
         if var m = f.marker {
             let anchor = f.markerAnchor ?? WBMarkerAnchor(width: fallbackSize.width, height: fallbackSize.height, x: m.x, y: m.y)
@@ -460,16 +461,28 @@ final class AppState: ObservableObject {
             f.marker = m
         }
         if let anchor = f.laneAnchor {
-            f.lanes = WBDisplayEngine.projectLanes(anchor.lanes, fromWidth: anchor.width, toWidth: newSize.width)
+            f.lanes = WBDisplayEngine.projectLanes(
+                anchor.lanes,
+                fromWidth: anchor.width,
+                toWidth: newSize.width,
+                fromRotation: anchor.rotationDegrees,
+                toRotation: f.rotationDegrees
+            )
         } else if !f.lanes.isEmpty {
-            let anchor = WBLaneAnchor(width: fallbackSize.width, lanes: f.lanes)
+            let anchor = WBLaneAnchor(width: fallbackSize.width, lanes: f.lanes, rotationDegrees: fallbackRotation)
             f.laneAnchor = anchor
-            f.lanes = WBDisplayEngine.projectLanes(anchor.lanes, fromWidth: anchor.width, toWidth: newSize.width)
+            f.lanes = WBDisplayEngine.projectLanes(
+                anchor.lanes,
+                fromWidth: anchor.width,
+                toWidth: newSize.width,
+                fromRotation: anchor.rotationDegrees,
+                toRotation: f.rotationDegrees
+            )
         }
     }
 
-    private func reconcileGeometry(at idx: Int, fallbackSize: (width: Int, height: Int)) {
-        projectGeometry(for: &frames[idx], fallbackSize: fallbackSize)
+    private func reconcileGeometry(at idx: Int, fallbackSize: (width: Int, height: Int), fallbackRotation: Double) {
+        projectGeometry(for: &frames[idx], fallbackSize: fallbackSize, fallbackRotation: fallbackRotation)
         if let sel = selectedLaneID, !frames[idx].lanes.contains(where: { $0.id == sel }) {
             selectedLaneID = nil
         }
@@ -495,14 +508,15 @@ final class AppState: ObservableObject {
             activeUnrotatedSignature == frameUnrotatedKey(for: frames[idx])
         mutateActive(continuous: continuous, rerender: !canSkipLiveCPU) { f in
             let prevSize = f.displaySize
+            let prevRotation = f.rotationDegrees
             if f.laneAnchor == nil && !f.lanes.isEmpty {
-                f.laneAnchor = WBLaneAnchor(width: prevSize.width, lanes: f.lanes)
+                f.laneAnchor = WBLaneAnchor(width: prevSize.width, lanes: f.lanes, rotationDegrees: prevRotation)
             }
             if f.markerAnchor == nil, let m = f.marker {
                 f.markerAnchor = WBMarkerAnchor(width: prevSize.width, height: prevSize.height, x: m.x, y: m.y)
             }
             f.rotationDegrees = nextDeg
-            projectGeometry(for: &f, fallbackSize: prevSize)
+            projectGeometry(for: &f, fallbackSize: prevSize, fallbackRotation: prevRotation)
         }
         if let sel = selectedLaneID, let cur = activeFrame, !cur.lanes.contains(where: { $0.id == sel }) {
             selectedLaneID = nil
@@ -545,7 +559,7 @@ final class AppState: ObservableObject {
     // MARK: - Marker Controls
 
     func presentImportMarkerPanel() {
-        guard canWork, activeFrame != nil else { return }
+        guard canWork, !isBusy, activeFrame != nil else { return }
         let panel = NSOpenPanel()
         panel.title = "选择 Marker 图像"
         panel.canChooseFiles = true
@@ -558,7 +572,7 @@ final class AppState: ObservableObject {
     }
 
     func importMarker(from url: URL) {
-        guard canWork, let targetID = activeFrame?.id, let targetFrame = activeFrame else { return }
+        guard canWork, !isBusy, let targetID = activeFrame?.id, let targetFrame = activeFrame else { return }
         isBusy = true
         busyLabel = "正在读取 Marker \(url.lastPathComponent)…"
         let tw = targetFrame.displayWidth
@@ -591,6 +605,13 @@ final class AppState: ObservableObject {
                     self.isBusy = false
                     self.busyLabel = ""
                     guard self.canWork, let idx = self.frames.firstIndex(where: { $0.id == targetID }) else { return }
+                    let markerBytes = marker.rawPixels.count * 2
+                    // Do not subtract the replaced marker because recordUndo retains its immutable buffer in history.
+                    let liveUsed = WBFileLoader.workspaceBytes(self.frames) + markerBytes
+                    guard liveUsed <= WBFileLoader.maxSharedDecodedBytes else {
+                        self.errorMessage = "导入 Marker 失败：工作区内存预算已满，请先关闭部分图像。"
+                        return
+                    }
                     self.protectedSources.formUnion(keys)
                     self.recordUndo(at: idx)
                     self.frames[idx].marker = marker
@@ -680,8 +701,15 @@ final class AppState: ObservableObject {
         recordUndo(at: idx)
         frames[idx].lanes.removeAll { $0.id == id }
         if let anchor = frames[idx].laneAnchor {
-            let remaining = anchor.lanes.filter { $0.id != id }
-            frames[idx].laneAnchor = remaining.isEmpty ? nil : WBLaneAnchor(width: anchor.width, lanes: remaining)
+            if anchor.lanes.contains(where: { $0.id == id }) {
+                let remaining = anchor.lanes.filter { $0.id != id }
+                frames[idx].laneAnchor = remaining.isEmpty
+                    ? nil
+                    : WBLaneAnchor(width: anchor.width, lanes: remaining, rotationDegrees: anchor.rotationDegrees)
+            } else {
+                // Legacy anchor could not be reliably matched to edited lane IDs; invalidate to avoid resurrection.
+                frames[idx].laneAnchor = nil
+            }
         }
         if selectedLaneID == id { selectedLaneID = nil }
     }
@@ -1090,33 +1118,145 @@ final class AppState: ObservableObject {
         return url
     }
 
-    /// Exclusively creates a new file in `directory` with auto-numbering (`name (2).ext`), never overwriting.
+    /// Exclusively creates a new file in `directory` with auto-numbering (`name (2).ext`), never overwriting
+    /// and never publishing a partial file on write/close failure.
     private nonisolated static func writeExclusively(data: Data, preferredName: String, in directory: URL) throws -> URL {
         let leaf = WBFileLoader.cleanLeaf(preferredName)
         let ext = (leaf as NSString).pathExtension
         let base = ext.isEmpty ? leaf : String(leaf.dropLast(ext.count + 1))
         let dotExt = ext.isEmpty ? "" : ".\(ext)"
 
-        for i in 1...9999 {
-            let candidateName = i == 1 ? leaf : "\(base) (\(i))\(dotExt)"
-            let candidateURL = directory.appendingPathComponent(candidateName)
-            let fd = open(candidateURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
-            if fd >= 0 {
-                defer { close(fd) }
-                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-                do {
-                    try handle.write(contentsOf: data)
-                    return candidateURL
-                } catch {
-                    try? FileManager.default.removeItem(at: candidateURL)
-                    throw error
-                }
-            } else if errno == EEXIST {
-                continue
-            } else {
+        func writeAllAndClose(_ data: Data, to url: URL) throws -> (dev: dev_t, ino: ino_t)? {
+            let fd = url.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+                guard let cPath else { errno = EINVAL; return -1 }
+                return Darwin.open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+            }
+            if fd < 0 {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
                     NSLocalizedDescriptionKey: String(cString: strerror(errno)),
                 ])
+            }
+            var writeErr: Int32 = 0
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < rawBuf.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        writeErr = errno == 0 ? EIO : errno
+                        break
+                    }
+                }
+            }
+            var st = stat()
+            let fstatOK = Darwin.fstat(fd, &st) == 0
+            let fstatErr: Int32 = fstatOK ? 0 : (errno == 0 ? EIO : errno)
+            let closeErr: Int32 = Darwin.close(fd) == 0 ? 0 : (errno == 0 ? EIO : errno)
+            if writeErr != 0 || !fstatOK || closeErr != 0 {
+                url.withUnsafeFileSystemRepresentation { cPath in
+                    guard let cPath else { return }
+                    if fstatOK {
+                        var cur = stat()
+                        if Darwin.lstat(cPath, &cur) == 0, cur.st_dev == st.st_dev, cur.st_ino == st.st_ino {
+                            _ = Darwin.unlink(cPath)
+                        }
+                    } else {
+                        _ = Darwin.unlink(cPath)
+                    }
+                }
+                let code = writeErr != 0 ? writeErr : (fstatErr != 0 ? fstatErr : closeErr)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+                    NSLocalizedDescriptionKey: String(cString: strerror(code)),
+                ])
+            }
+            return (st.st_dev, st.st_ino)
+        }
+
+        let tempURL = directory.appendingPathComponent(".openwb-copy-\(UUID().uuidString).tmp")
+        var tempIdentity: (dev: dev_t, ino: ino_t)? = nil
+        var tempStaged = false
+        do {
+            tempIdentity = try writeAllAndClose(data, to: tempURL)
+            tempStaged = true
+        } catch let err as NSError where err.domain == NSPOSIXErrorDomain &&
+            [Int(EACCES), Int(EPERM), Int(ENOTSUP), Int(EINVAL)].contains(err.code) {
+            tempStaged = false
+        }
+        defer {
+            if tempStaged, let expected = tempIdentity {
+                tempURL.withUnsafeFileSystemRepresentation { cPath in
+                    guard let cPath else { return }
+                    var cur = stat()
+                    if Darwin.lstat(cPath, &cur) == 0, cur.st_dev == expected.dev, cur.st_ino == expected.ino {
+                        _ = Darwin.unlink(cPath)
+                    }
+                }
+            }
+        }
+
+        func verifyTempIdentity() throws {
+            guard let expected = tempIdentity else {
+                throw WBError.invalidData("临时文件身份不可用，已中止保存。")
+            }
+            let matched = tempURL.withUnsafeFileSystemRepresentation { cPath -> Bool in
+                guard let cPath else { return false }
+                var cur = stat()
+                return Darwin.lstat(cPath, &cur) == 0 && cur.st_dev == expected.dev && cur.st_ino == expected.ino
+            }
+            guard matched else {
+                tempStaged = false
+                throw WBError.invalidData("临时文件已被外部修改，已中止保存。")
+            }
+        }
+
+        for i in 1...9999 {
+            let candidateName = i == 1 ? leaf : "\(base) (\(i))\(dotExt)"
+            let candidateURL = directory.appendingPathComponent(candidateName)
+            if tempStaged {
+                try verifyTempIdentity()
+                let renameErr: Int32 = tempURL.withUnsafeFileSystemRepresentation { src in
+                    candidateURL.withUnsafeFileSystemRepresentation { dst in
+                        guard let src, let dst else { return EINVAL }
+                        return Darwin.renamex_np(src, dst, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+                    }
+                }
+                if renameErr == 0 {
+                    tempStaged = false
+                    return candidateURL
+                }
+                if renameErr == EEXIST { continue }
+                if renameErr == ENOTSUP || renameErr == EINVAL || renameErr == EXDEV {
+                    try verifyTempIdentity()
+                    let linkErr: Int32 = tempURL.withUnsafeFileSystemRepresentation { src in
+                        candidateURL.withUnsafeFileSystemRepresentation { dst in
+                            guard let src, let dst else { return EINVAL }
+                            return Darwin.link(src, dst) == 0 ? 0 : errno
+                        }
+                    }
+                    if linkErr == 0 {
+                        return candidateURL
+                    }
+                    if linkErr == EEXIST { continue }
+                    if linkErr != ENOTSUP && linkErr != EPERM && linkErr != EINVAL && linkErr != EXDEV {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(linkErr), userInfo: [
+                            NSLocalizedDescriptionKey: String(cString: strerror(linkErr)),
+                        ])
+                    }
+                } else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(renameErr), userInfo: [
+                        NSLocalizedDescriptionKey: String(cString: strerror(renameErr)),
+                    ])
+                }
+            }
+            do {
+                _ = try writeAllAndClose(data, to: candidateURL)
+                return candidateURL
+            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EEXIST) {
+                continue
             }
         }
         throw WBError.limitExceeded("同名副本数量过多，请整理输出目录。")

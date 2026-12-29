@@ -151,9 +151,26 @@ final class StorePurchases: ObservableObject {
     private var catalogRevision = 0
     private var expiryTimer: Task<Void, Never>?
     private var lastSave = Date.distantPast
-    /// Holds verified transactions awaiting merge & persistence so a newer foreground refresh never drops a refund.
-    private var pendingTransactions: [UInt64: Transaction] = [:]
-    private var finishedTransactionIDs: Set<UInt64> = []
+    /// Holds verified transaction revisions awaiting merge & persistence so a newer foreground refresh never drops a refund.
+    private var pendingTransactions: [String: Transaction] = [:]
+    private var finishedTransactionKeys: Set<String> = []
+
+    private static func transactionRevisionKey(_ tx: Transaction) -> String {
+        let rev = tx.revocationDate?.timeIntervalSinceReferenceDate.bitPattern ?? 0
+        return "\(tx.id)|\(tx.signedDate.timeIntervalSinceReferenceDate.bitPattern)|\(rev)"
+    }
+
+    private static func isAppTransactionRevoked(_ proof: AppTransaction) -> Bool {
+        #if compiler(>=6.4)
+        if proof.revocationDate != nil { return true }
+        #endif
+        if let json = try? JSONSerialization.jsonObject(with: proof.jsonRepresentation) as? [String: Any],
+           let raw = json["appRevocationDate"], !(raw is NSNull) {
+            if let s = raw as? String { return !s.isEmpty }
+            return true
+        }
+        return false
+    }
 
     var price: String? { products[StoreID.lifetime]?.displayPrice }
     var canTry: Bool {
@@ -238,7 +255,7 @@ final class StorePurchases: ObservableObject {
             guard token == revision else { return }
             guard case .verified(let proof) = appResult,
                   proof.bundleID == StoreID.bundle,
-                  proof.revocationDate == nil,
+                  !Self.isAppTransactionRevoked(proof),
                   StoreID.environments.contains(proof.environment.rawValue)
             else {
                 appRejected = true
@@ -320,7 +337,7 @@ final class StorePurchases: ObservableObject {
         }
 
         // 5. Merge only transactions matching resolvedOwner
-        var mergedIDs: Set<UInt64> = []
+        var mergedKeys = Set<String>()
         for tx in orders {
             let txOwner = StoreOwner(
                 environment: tx.environment.rawValue,
@@ -334,7 +351,7 @@ final class StorePurchases: ObservableObject {
                 signed: tx.signedDate,
                 revoked: tx.revocationDate != nil
             ))
-            mergedIDs.insert(tx.id)
+            mergedKeys.insert(Self.transactionRevisionKey(tx))
         }
 
         // 6. Commit atomically with clock sampled strictly AFTER all awaits
@@ -344,15 +361,22 @@ final class StorePurchases: ObservableObject {
         record = candidateRecord
         keychainWritable = canWriteKeychain
         if ownerChanged { lastSave = .distantPast }
-        let persistedSafely = reconcile(forceSave: !mergedIDs.isEmpty)
+        let persistedSafely = reconcile(forceSave: !mergedKeys.isEmpty)
 
-        // 7. Finish only queued transactions that were confirmed merged & safely persisted/invalidated
+        // 7. Finish only queued transaction revisions that were confirmed merged & safely persisted/invalidated.
+        // Claim matching revisions synchronously BEFORE any `await tx.finish()` so a newer revision
+        // arriving during suspension is never deleted from `pendingTransactions`.
         if persistedSafely {
-            let readyToFinish = pendingTransactions.values.filter { mergedIDs.contains($0.id) }
-            for tx in readyToFinish {
-                pendingTransactions.removeValue(forKey: tx.id)
-                if finishedTransactionIDs.insert(tx.id).inserted {
-                    await tx.finish()
+            var readyToFinish: [(key: String, tx: Transaction)] = []
+            for (key, tx) in pendingTransactions where mergedKeys.contains(key) {
+                readyToFinish.append((key, tx))
+            }
+            for item in readyToFinish {
+                pendingTransactions.removeValue(forKey: item.key)
+            }
+            for item in readyToFinish {
+                if finishedTransactionKeys.insert(item.key).inserted {
+                    await item.tx.finish()
                 }
             }
         }
@@ -422,15 +446,16 @@ final class StorePurchases: ObservableObject {
             notice = "未能验证交易，请恢复购买。"
             return
         }
-        pendingTransactions[tx.id] = tx
+        let key = Self.transactionRevisionKey(tx)
+        pendingTransactions[key] = tx
         await refresh()
-        if pendingTransactions[tx.id] != nil {
+        if pendingTransactions[key] != nil {
             let txOwner = StoreOwner(
                 environment: tx.environment.rawValue,
                 scope: StoreAccountScope(rawAccountID: tx.appTransactionID)
             )
             if appRejected || (owner != nil && owner != txOwner) {
-                pendingTransactions.removeValue(forKey: tx.id)
+                pendingTransactions.removeValue(forKey: key)
                 notice = "交易与当前商店账户不匹配，请确认账户后恢复购买。"
             }
         } else if access == .locked {

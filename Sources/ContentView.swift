@@ -830,10 +830,15 @@ struct WBInspectorView: View {
                     if let i = f.lanes.firstIndex(where: { $0.id == laneID }) {
                         f.lanes[i][keyPath: field] = value
                     }
-                    if let anchor = f.laneAnchor, let j = anchor.lanes.firstIndex(where: { $0.id == laneID }) {
-                        var updated = anchor.lanes
-                        updated[j][keyPath: field] = value
-                        f.laneAnchor = WBLaneAnchor(width: anchor.width, lanes: updated)
+                    if let anchor = f.laneAnchor {
+                        if let j = anchor.lanes.firstIndex(where: { $0.id == laneID }) {
+                            var updated = anchor.lanes
+                            updated[j][keyPath: field] = value
+                            f.laneAnchor = WBLaneAnchor(width: anchor.width, lanes: updated, rotationDegrees: anchor.rotationDegrees)
+                        } else {
+                            // Unmatched legacy anchor: invalidate on explicit user rename so stale labels cannot return.
+                            f.laneAnchor = nil
+                        }
                     }
                 }
             }

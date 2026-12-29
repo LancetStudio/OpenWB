@@ -149,6 +149,13 @@ enum WBAppVersion {
 struct WBLaneAnchor: Equatable, Sendable {
     let width: Int
     let lanes: [WBLane]
+    let rotationDegrees: Double
+
+    init(width: Int, lanes: [WBLane], rotationDegrees: Double = 0.0) {
+        self.width = width
+        self.lanes = lanes
+        self.rotationDegrees = rotationDegrees
+    }
 }
 
 struct WBMarkerAnchor: Equatable, Sendable {
@@ -726,14 +733,25 @@ enum WBDisplayEngine {
     }
 
     /// Projects unclipped anchor lanes cleanly to `toWidth` without cumulative rounding drift.
-    static func projectLanes(_ lanes: [WBLane], fromWidth: Int, toWidth: Int) -> [WBLane] {
+    /// Mirrors horizontal lane positions when the net rotation crosses beyond 90° (e.g., 180° flips
+    /// or 5° followed by 180°) so left/right sample identities stay aligned with pixels.
+    static func projectLanes(
+        _ lanes: [WBLane],
+        fromWidth: Int,
+        toWidth: Int,
+        fromRotation: Double = 0.0,
+        toRotation: Double = 0.0
+    ) -> [WBLane] {
         guard !lanes.isEmpty else { return [] }
-        guard toWidth != fromWidth else { return lanes }
+        let delta = normalizeRotation(toRotation - fromRotation)
+        let flipHorizontal = abs(delta) > 90.0 + 1e-6
+        guard toWidth != fromWidth || flipHorizontal else { return lanes }
         let maxW = Double(toWidth)
         let dx = Double(toWidth - fromWidth) / 2.0
-        return lanes.compactMap { lane in
+        var projected: [WBLane] = lanes.compactMap { lane in
+            let baseX = flipHorizontal ? (Double(fromWidth) - lane.end) : lane.x
             let span = min(maxW, max(2.0, lane.end - lane.x))
-            let shiftedX = min(maxW - span, max(0.0, (lane.x + dx).rounded()))
+            let shiftedX = min(maxW - span, max(0.0, (baseX + dx).rounded()))
             let shiftedEnd = min(maxW, shiftedX + span)
             guard shiftedEnd - shiftedX >= 2.0 else { return nil }
             var updated = lane
@@ -741,6 +759,10 @@ enum WBDisplayEngine {
             updated.end = shiftedEnd
             return updated
         }
+        if flipHorizontal {
+            projected.sort { $0.x < $1.x }
+        }
+        return projected
     }
 
     /// Returns the exact bounding box for `rotationDegrees`, or `nil` if the rotated canvas
@@ -1486,7 +1508,7 @@ enum WBProjectCodec {
                 "bg": f.midtone,
                 "edits": NSNull(),
                 "lanes": f.lanes.map { l in
-                    ["x": l.x, "end": l.end, "name": l.name, "sample": l.sample] as [String: Any]
+                    ["id": l.id.uuidString, "x": l.x, "end": l.end, "name": l.name, "sample": l.sample] as [String: Any]
                 },
             ]
             if rotDeg != 0.0 {
@@ -1497,12 +1519,17 @@ enum WBProjectCodec {
                 guard anchor.lanes.count <= 1024 else {
                     throw WBError.limitExceeded("单张图像的泳道数不能超过 1024。")
                 }
-                dict["laneAnchor"] = [
+                let anchorRot = WBDisplayEngine.normalizeRotation(anchor.rotationDegrees)
+                var anchorDict: [String: Any] = [
                     "w": anchor.width,
                     "lanes": anchor.lanes.map { l in
-                        ["x": l.x, "end": l.end, "name": l.name, "sample": l.sample] as [String: Any]
+                        ["id": l.id.uuidString, "x": l.x, "end": l.end, "name": l.name, "sample": l.sample] as [String: Any]
                     },
-                ] as [String: Any]
+                ]
+                if anchorRot != 0.0 {
+                    anchorDict["rotDeg"] = NSDecimalNumber(string: String(format: "%.1f", anchorRot))
+                }
+                dict["laneAnchor"] = anchorDict
                 needsV4 = true
             }
             if let ma = f.markerAnchor, f.marker != nil {
@@ -1523,6 +1550,8 @@ enum WBProjectCodec {
                     }
                     dict["fczPath"] = path
                     dict["fczGraySHA256"] = ZlibCodec.sha256Hex(f.rawPixels)
+                } else {
+                    dict["channelGraySHA256"] = ZlibCodec.sha256Hex(f.rawPixels)
                 }
             } else {
                 dict["gray"] = encodeUInt16Base64(f.rawPixels)
@@ -1714,13 +1743,22 @@ enum WBProjectCodec {
             let name = (d["name"] as? String) ?? "Blot"
             let sourceName = (d["source"] as? String) ?? name
             let derived = (d["derived"] as? Bool) ?? false
-            let channel = (d["channel"] as? Int) ?? 0
+            let hasExplicitChannel = d["channel"] != nil && !(d["channel"] is NSNull)
+            let channel = hasExplicitChannel ? try intNum(d, "channel", 0, 1024) : 0
 
             var page: DecodedRasterPage
             var container: WBContainerSource?
-            var sourceHash: String? = (d["sourceHash"] as? String)
+            var sourceHash: String? = nil
+            if let rawHash = d["sourceHash"], !(rawHash is NSNull) {
+                guard let hashStr = rawHash as? String, !hashStr.isEmpty else {
+                    throw WBError.verificationFailed("项目中的仪器来源校验值格式无效。")
+                }
+                sourceHash = hashStr
+            }
 
-            if let cIdx = d["containerIndex"] as? Int {
+            let hasContainerIndex = d["containerIndex"] != nil && !(d["containerIndex"] is NSNull)
+            if hasContainerIndex {
+                let cIdx = try intNum(d, "containerIndex", 0, max(0, restoredContainers.count - 1))
                 guard cIdx >= 0, cIdx < restoredContainers.count,
                       !restoredContainers[cIdx].usedChannels.contains(channel),
                       channel >= 0, channel < restoredContainers[cIdx].pages.count
@@ -1729,13 +1767,13 @@ enum WBProjectCodec {
                 }
                 let matched = restoredContainers[cIdx].pages[channel]
                 let source = restoredContainers[cIdx].container
+                if source.channelCount > 1, !hasExplicitChannel {
+                    throw WBError.invalidData("多通道仪器项目缺少有效的通道序号。")
+                }
+                guard let expectedHash = sourceHash, expectedHash.lowercased() == source.sha256 else {
+                    throw WBError.verificationFailed("项目中的仪器来源与当前曝光图不一致。")
+                }
                 if source.fileExtension == "fcz" {
-                    if source.channelCount > 1, d["channel"] as? Int == nil {
-                        throw WBError.invalidData("多通道 FCZ 项目缺少有效的通道序号。")
-                    }
-                    guard sourceHash == nil || sourceHash?.lowercased() == source.sha256 else {
-                        throw WBError.verificationFailed("项目中的 FCZ 来源与当前曝光图不一致。")
-                    }
                     if d["fczPath"] != nil || d["fczGraySHA256"] != nil {
                         guard let path = d["fczPath"] as? String, path == matched.originalArchivePath,
                               let hash = d["fczGraySHA256"] as? String, hash == ZlibCodec.sha256Hex(matched.pixels) else {
@@ -1743,6 +1781,11 @@ enum WBProjectCodec {
                         }
                     } else if matched.legacyCalibrationChanged {
                         calibrationChanged = true
+                    }
+                } else if let rawChanHash = d["channelGraySHA256"], !(rawChanHash is NSNull) {
+                    guard let chanHash = rawChanHash as? String,
+                          chanHash.lowercased() == ZlibCodec.sha256Hex(matched.pixels) else {
+                        throw WBError.verificationFailed("仪器通道像素校验失败，已停止载入以防通道错配。")
                     }
                 }
                 guard matched.width == w, matched.height == h, matched.bits == bits else {
@@ -1800,12 +1843,16 @@ enum WBProjectCodec {
             }
 
             let dispW = Double(frame.displayWidth)
+            var lanesHadExplicitIDs = false
             if let rawLanes = d["lanes"] as? [[String: Any]] {
                 guard rawLanes.count <= 1024 else { throw WBError.invalidData("项目中的泳道数超过 1024。") }
                 frame.lanes = try rawLanes.map { l in
                     let lx = try num(l, "x", 0, dispW)
                     let lend = try num(l, "end", lx, dispW)
+                    let parsedID = (l["id"] as? String).flatMap(UUID.init(uuidString:))
+                    if parsedID != nil { lanesHadExplicitIDs = true }
                     return WBLane(
+                        id: parsedID ?? UUID(),
                         x: lx,
                         end: lend,
                         name: String(((l["name"] as? String) ?? "").prefix(120)),
@@ -1816,11 +1863,18 @@ enum WBProjectCodec {
             if let anchorDict = d["laneAnchor"] as? [String: Any],
                let anchorLanes = anchorDict["lanes"] as? [[String: Any]] {
                 let anchorW = try intNum(anchorDict, "w", 1, 65_536)
+                let anchorRot = anchorDict["rotDeg"] != nil
+                    ? WBDisplayEngine.normalizeRotation(try num(anchorDict, "rotDeg", -360, 360))
+                    : 0.0
                 guard anchorLanes.count <= 1024 else { throw WBError.invalidData("项目中的泳道数超过 1024。") }
-                let parsed = try anchorLanes.map { l in
+                var anchorHadExplicitIDs = false
+                var parsed = try anchorLanes.map { l in
                     let lx = try num(l, "x", 0, Double(anchorW))
                     let lend = try num(l, "end", lx, Double(anchorW))
+                    let parsedID = (l["id"] as? String).flatMap(UUID.init(uuidString:))
+                    if parsedID != nil { anchorHadExplicitIDs = true }
                     return WBLane(
+                        id: parsedID ?? UUID(),
                         x: lx,
                         end: lend,
                         name: String(((l["name"] as? String) ?? "").prefix(120)),
@@ -1828,7 +1882,52 @@ enum WBProjectCodec {
                     )
                 }
                 if !parsed.isEmpty {
-                    frame.laneAnchor = WBLaneAnchor(width: anchorW, lanes: parsed)
+                    // Discard any stale laneAnchor whose lane count differs from current lanes so deleted lanes cannot resurrect.
+                    if parsed.count != frame.lanes.count {
+                        parsed = []
+                    } else if !lanesHadExplicitIDs && !anchorHadExplicitIDs {
+                        // Legacy projects saved lanes and laneAnchor without UUIDs: realign matching IDs by projection.
+                        let projected = WBDisplayEngine.projectLanes(
+                            parsed,
+                            fromWidth: anchorW,
+                            toWidth: frame.displayWidth,
+                            fromRotation: anchorRot,
+                            toRotation: frame.rotationDegrees
+                        )
+                        if projected.count == frame.lanes.count {
+                            var usedLaneIndices = Set<Int>()
+                            var allMatched = true
+                            for i in parsed.indices {
+                                if let matchIdx = frame.lanes.indices.first(where: { j in
+                                    !usedLaneIndices.contains(j)
+                                        && abs(frame.lanes[j].x - projected[i].x) <= 1.0
+                                        && abs(frame.lanes[j].end - projected[i].end) <= 1.0
+                                        && frame.lanes[j].name == parsed[i].name
+                                        && frame.lanes[j].sample == parsed[i].sample
+                                }) {
+                                    parsed[i].id = frame.lanes[matchIdx].id
+                                    usedLaneIndices.insert(matchIdx)
+                                } else {
+                                    allMatched = false
+                                    break
+                                }
+                            }
+                            if !allMatched {
+                                parsed = []
+                            }
+                        } else {
+                            parsed = []
+                        }
+                    } else {
+                        let laneIDs = Set(frame.lanes.map(\.id))
+                        let anchorIDs = Set(parsed.map(\.id))
+                        if laneIDs.count != frame.lanes.count || anchorIDs != laneIDs {
+                            parsed = []
+                        }
+                    }
+                    if !parsed.isEmpty {
+                        frame.laneAnchor = WBLaneAnchor(width: anchorW, lanes: parsed, rotationDegrees: anchorRot)
+                    }
                 }
             }
             if let maDict = d["markerAnchor"] as? [String: Any] {

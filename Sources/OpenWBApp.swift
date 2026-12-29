@@ -234,7 +234,7 @@ struct OpenWBApp: App {
                     }
                 }
                 .keyboardShortcut("4", modifiers: .option)
-                .disabled(state.activeFrame == nil || !state.canWork)
+                .disabled(state.activeFrame == nil || !state.canWork || state.isBusy)
 
                 Divider()
 

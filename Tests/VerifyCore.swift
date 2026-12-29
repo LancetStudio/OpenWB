@@ -26,7 +26,8 @@ struct VerifyCore {
         try testMarkerPersistence()
         try testAdaptiveLevelScaleAndHistogram()
         try testNonDestructiveRotationAndExports()
-        print("PASS: all 20 core format, security, LUT, level-scale, rotation, project, and export regression suites")
+        try testDualModelAuditRegressions()
+        print("PASS: all 21 core format, security, LUT, level-scale, rotation, project, audit, and export regression suites")
         #if VERIFY_APP_STATE
         try await testWorkspace()
         #endif
@@ -1354,10 +1355,11 @@ struct VerifyCore {
         frame.hi = 65_535
         frame.rotationDegrees = 127.6
         precondition(frame.totalRotationDegrees == 127.6 && !frame.isLosslessRotation)
-        frame.lanes = [WBLane(x: 2, end: Double(frame.displayWidth - 2), name: "L1", sample: "WT")]
+        let rotLane = WBLane(x: 2, end: Double(frame.displayWidth - 2), name: "L1", sample: "WT")
+        frame.lanes = [rotLane]
 
         // Pack & unpack project preserves rawPixels untouched + arbitrary free rotation + lanes + v4 version
-        frame.laneAnchor = WBLaneAnchor(width: w, lanes: [WBLane(x: 4, end: 20, name: "L1", sample: "WT")])
+        frame.laneAnchor = WBLaneAnchor(width: w, lanes: [WBLane(id: rotLane.id, x: 4, end: 20, name: "L1", sample: "WT")])
         let proj = try WBProjectCodec.pack(frames: [frame])
         let projJSON = try JSONSerialization.jsonObject(with: proj) as! [String: Any]
         precondition((projJSON["version"] as? Int) == 4, "Rotated project must use version 4")
@@ -1493,6 +1495,142 @@ struct VerifyCore {
         let rotCG = WBDisplayEngine.renderFrame(frame, original: false)!
         precondition(origCG.width == w && origCG.height == h)
         precondition(rotCG.width == frame.displayWidth && rotCG.height == frame.displayHeight)
+    }
+
+    // MARK: - 21. Dual-Model Audit Regressions (WB-01..WB-08)
+
+    static func testDualModelAuditRegressions() throws {
+        // WB-01: Lane UUIDs and laneAnchor UUIDs/rotation survive .openwb pack/unpack without detaching.
+        let lane1 = WBLane(x: 10, end: 30, name: "Ctrl", sample: "WT")
+        let lane2 = WBLane(x: 40, end: 70, name: "KO", sample: "Mut")
+        let page = DecodedRasterPage(width: 100, height: 40, pixels: [UInt16](repeating: 20_000, count: 4000), bits: 16, label: "")
+        var frame = WBFileLoader.makeFrame(
+            page: page, displayName: "lanes.tif", sourceName: "lanes.tif",
+            sourceURL: nil, sourceHash: nil, container: nil, archive: nil, channelIndex: 0
+        )
+        frame.rotationDegrees = 15.0
+        frame.laneAnchor = WBLaneAnchor(width: 100, lanes: [lane1, lane2], rotationDegrees: 0.0)
+        frame.lanes = WBDisplayEngine.projectLanes([lane1, lane2], fromWidth: 100, toWidth: frame.displayWidth, fromRotation: 0.0, toRotation: 15.0)
+        let packed = try WBProjectCodec.pack(frames: [frame])
+        let reopened = try WBProjectCodec.unpack(bytes: packed, remainingDecodedBytes: 50_000_000).frames[0]
+        precondition(reopened.lanes.map(\.id) == [lane1.id, lane2.id], "WB-01: lane UUIDs did not round-trip")
+        precondition(reopened.laneAnchor?.lanes.map(\.id) == [lane1.id, lane2.id], "WB-01: laneAnchor UUIDs did not round-trip")
+        precondition(reopened.laneAnchor?.rotationDegrees == 0.0)
+
+        // WB-01 R2: Legacy project where laneAnchor has extra deleted lane must discard stale anchor instead of resurrecting deleted lane.
+        do {
+            var legacyObj = try JSONSerialization.jsonObject(with: packed) as! [String: Any]
+            var legacyFrames = legacyObj["frames"] as! [[String: Any]]
+            var lArr = legacyFrames[0]["lanes"] as! [[String: Any]]
+            for i in lArr.indices { lArr[i].removeValue(forKey: "id") }
+            lArr.removeLast() // Only lane1 remains
+            legacyFrames[0]["lanes"] = lArr
+            var anchor = legacyFrames[0]["laneAnchor"] as! [String: Any]
+            var aLanes = anchor["lanes"] as! [[String: Any]]
+            for i in aLanes.indices { aLanes[i].removeValue(forKey: "id") }
+            anchor["lanes"] = aLanes // Still has 2 lanes
+            legacyFrames[0]["laneAnchor"] = anchor
+            legacyObj["frames"] = legacyFrames
+            let legacyReopened = try WBProjectCodec.unpack(
+                bytes: try JSONSerialization.data(withJSONObject: legacyObj),
+                remainingDecodedBytes: 50_000_000
+            ).frames[0]
+            precondition(legacyReopened.lanes.count == 1 && legacyReopened.laneAnchor == nil,
+                         "WB-01 R2: stale legacy laneAnchor could resurrect deleted lane")
+        }
+
+        // WB-02: Exact 180° flip and non-90° + 180° (e.g. 5° -> 185°) mirror lane horizontal coordinates & reverse lane order.
+        let mirrored = WBDisplayEngine.projectLanes([lane1, lane2], fromWidth: 100, toWidth: 100, fromRotation: 0.0, toRotation: 180.0)
+        precondition(mirrored.count == 2)
+        precondition(mirrored[0].id == lane2.id && mirrored[0].x == 30 && mirrored[0].end == 60, "WB-02: lane2 mirror mismatch")
+        precondition(mirrored[1].id == lane1.id && mirrored[1].x == 70 && mirrored[1].end == 90, "WB-02: lane1 mirror mismatch")
+        let flipped185 = WBDisplayEngine.projectLanes([lane1], fromWidth: 100, toWidth: 104, fromRotation: 0.0, toRotation: -175.0)
+        precondition(flipped185.count == 1 && flipped185[0].x == 72 && flipped185[0].end == 92,
+                     "WB-02 R2: 5° + 180° flip failed to mirror lane (got \(flipped185.first?.x ?? -1))")
+
+        // WB-03: Non-FCZ .openwb rejects mismatched/missing/non-string sourceHash, boolean channel, and swapped channels.
+        var clx = Data(count: 16)
+        func appendCLXPlane(_ px: UInt16) {
+            clx.append(Data(count: 12))
+            clx.appendUInt32LE(2); clx.appendUInt32LE(1); clx.appendUInt32LE(16)
+            clx.append(Data(count: 8)); clx.appendUInt32LE(4)
+            clx.appendUInt16LE(px); clx.appendUInt16LE(px)
+        }
+        appendCLXPlane(100); appendCLXPlane(500)
+        let multiFrames = try WBFileLoader.load(bytes: clx, fileName: "dual.clx").frames
+        precondition(multiFrames.count == 2)
+        let multiProj = try WBProjectCodec.pack(frames: multiFrames)
+        var multiObj = try JSONSerialization.jsonObject(with: multiProj) as! [String: Any]
+        var rows = multiObj["frames"] as! [[String: Any]]
+        rows[0]["sourceHash"] = "0000000000000000"
+        multiObj["frames"] = rows
+        precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: multiObj), fileName: "badhash.openwb")) == nil, "WB-03: mismatched sourceHash accepted")
+        rows = (try JSONSerialization.jsonObject(with: multiProj) as! [String: Any])["frames"] as! [[String: Any]]
+        rows[0].removeValue(forKey: "sourceHash")
+        multiObj["frames"] = rows
+        precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: multiObj), fileName: "missinghash.openwb")) == nil, "WB-03 R2: missing sourceHash accepted")
+        rows = (try JSONSerialization.jsonObject(with: multiProj) as! [String: Any])["frames"] as! [[String: Any]]
+        rows[0]["sourceHash"] = 12345
+        multiObj["frames"] = rows
+        precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: multiObj), fileName: "wrongtypehash.openwb")) == nil, "WB-03 R2: non-string sourceHash accepted")
+        rows = (try JSONSerialization.jsonObject(with: multiProj) as! [String: Any])["frames"] as! [[String: Any]]
+        rows[0]["channel"] = true
+        multiObj["frames"] = rows
+        precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: multiObj), fileName: "boolchan.openwb")) == nil, "WB-03 R2: boolean channel accepted")
+        rows = (try JSONSerialization.jsonObject(with: multiProj) as! [String: Any])["frames"] as! [[String: Any]]
+        rows[0]["channel"] = 1
+        rows[1]["channel"] = 0
+        multiObj["frames"] = rows
+        precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: multiObj), fileName: "swapped.openwb")) == nil, "WB-03 R2: swapped equal-size CLX channels accepted")
+        rows = (try JSONSerialization.jsonObject(with: multiProj) as! [String: Any])["frames"] as! [[String: Any]]
+        rows[0].removeValue(forKey: "channel")
+        multiObj["frames"] = rows
+        precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: multiObj), fileName: "nochan.openwb")) == nil, "WB-03: missing channel accepted on multi-channel non-FCZ")
+
+        // WB-04: TIFF strip overlapping IFD table AND overlapping strips within a page are rejected.
+        var badTIFF = buildSyntheticBETIFF(w: 2, h: 2, bits: 8, compression: 1, photo: 1, predictor: 1, orientation: 1, strip: Data([1, 2, 3, 4]))
+        let stripOffPos = 8 + 2 + 5 * 12 + 8
+        badTIFF[stripOffPos] = 0; badTIFF[stripOffPos + 1] = 0; badTIFF[stripOffPos + 2] = 0; badTIFF[stripOffPos + 3] = 12
+        precondition((try? RasterCodec.decodeTIFF(badTIFF)) == nil, "WB-04: TIFF strip overlapping IFD table was accepted")
+        do {
+            // Two strips pointing to the same pixel offset (101, 202 duplicated) must be rejected.
+            var dupStrip = Data([0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08])
+            // 8 tags: 256(w=2), 257(h=2), 258(bits=8), 259(comp=1), 262(photo=1), 273(stripOffsets=2xLONG), 278(rowsPerStrip=1), 279(stripByteCounts=2xLONG)
+            let ifdLen = 2 + 8 * 12 + 4
+            let offsetsPos = 8 + ifdLen
+            let countsPos = offsetsPos + 8
+            let pixelPos = countsPos + 8
+            func addU16BE(_ v: UInt16) { dupStrip.append(UInt8(v >> 8)); dupStrip.append(UInt8(v & 0xFF)) }
+            addU16BE(8)
+            func addTag(_ t: UInt16, _ ty: UInt16, _ cnt: UInt32, _ val: UInt32) {
+                addU16BE(t); addU16BE(ty); dupStrip.appendUInt32BE(cnt); dupStrip.appendUInt32BE(val)
+            }
+            addTag(256, 4, 1, 2); addTag(257, 4, 1, 2); addTag(258, 3, 1, 8 << 16); addTag(259, 3, 1, 1 << 16)
+            addTag(262, 3, 1, 1 << 16); addTag(273, 4, 2, UInt32(offsetsPos)); addTag(278, 4, 1, 1); addTag(279, 4, 2, UInt32(countsPos))
+            dupStrip.appendUInt32BE(0)
+            dupStrip.appendUInt32BE(UInt32(pixelPos)); dupStrip.appendUInt32BE(UInt32(pixelPos))
+            dupStrip.appendUInt32BE(2); dupStrip.appendUInt32BE(2)
+            dupStrip.append(Data([101, 202]))
+            precondition((try? RasterCodec.decodeTIFF(dupStrip)) == nil, "WB-04 R2: overlapping TIFF strips were accepted")
+        }
+
+        // WB-05: Derived SCN whose pixel data was tampered (even if Content-Description: ItemHeaderTag was renamed) is rejected.
+        let scnOrig = try ExposureCodec.createDerivedSCN(
+            width: 2, height: 2, pixels: [100, 120, 140, 160], sourceName: "blot.tif",
+            sourceHash: nil, sourceDerived: false, inverted: false,
+            displayParameters: (black: 0, white: 5000, midtone: 0, inverted: false)
+        )
+        var tamperedSCN = scnOrig
+        let needle = Data([100, 0, 120, 0, 140, 0, 160, 0])
+        let range = tamperedSCN.range(of: needle)!
+        tamperedSCN.replaceSubrange(range, with: Data([101, 0, 120, 0, 140, 0, 160, 0]))
+        precondition((try? ExposureCodec.read(bytes: tamperedSCN, fileName: "tampered.scn")) == nil, "WB-05: tampered derived SCN pixel payload was accepted")
+        if let descRange = tamperedSCN.range(of: Data("ItemHeaderTag".utf8)) {
+            var renamedDescSCN = tamperedSCN
+            renamedDescSCN.replaceSubrange(descRange, with: Data("CustomHeaderX".utf8))
+            precondition((try? ExposureCodec.read(bytes: renamedDescSCN, fileName: "renamed.scn")) == nil,
+                         "WB-05 R2: renaming ItemHeaderTag bypassed OpenWBProvenance pixel verification")
+        }
     }
 
     static func injectPNGExifOrientation(_ png: Data, orientation: UInt16) -> Data {

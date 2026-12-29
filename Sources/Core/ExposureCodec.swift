@@ -39,10 +39,18 @@ enum ExposureCodec {
         let displayInverted: Bool?
     }
 
+    private struct ProvenanceCheck {
+        let width: Int
+        let height: Int
+        let bits: Int
+        let sha256: String
+    }
+
     private struct ParseMetadata {
         var derived = false
         var ambiguous = false
         var displayBaked = false
+        var provenanceCheck: ProvenanceCheck? = nil
     }
 
     private static let trailerPrefix = Data("\nOpen WB DERIVED\n".utf8)
@@ -76,7 +84,18 @@ enum ExposureCodec {
         }
 
         try validatePlanes(planes)
-        return decodePlanes(planes, metadata: metadata)
+        let pages = decodePlanes(planes, metadata: metadata)
+        if let expected = metadata.provenanceCheck {
+            guard pages.count == 1,
+                  pages[0].width == expected.width,
+                  pages[0].height == expected.height,
+                  pages[0].bits == expected.bits,
+                  ZlibCodec.sha256Hex(pages[0].pixels).caseInsensitiveCompare(expected.sha256) == .orderedSame
+            else {
+                throw WBError.invalidData("SCN 派生记录与图像像素校验不一致。")
+            }
+        }
+        return pages
     }
 
     private static func validatePlanes(_ planes: [RawPlane]) throws {
@@ -302,18 +321,47 @@ enum ExposureCodec {
                         throw WBError.unsupported("暂不支持这种 SCN 图像编码。")
                     }
                     images.append(raw)
-                } else if desc == "imageheader" || desc == "itemheadertag" || desc == "itemprotocolsettingstag" ||
-                            (desc.isEmpty && mime.lowercased().contains("xml")) {
-                    if desc == "itemprotocolsettingstag" && raw.count > 4 * 1024 * 1024 {
-                        metadata.ambiguous = true
+                } else {
+                    let isKnownXMLPart = desc == "imageheader" || desc == "itemheadertag" || desc == "itemprotocolsettingstag" ||
+                        (desc.isEmpty && mime.lowercased().contains("xml"))
+                    if raw.count > 4 * 1024 * 1024 {
+                        if desc == "itemprotocolsettingstag" {
+                            metadata.ambiguous = true
+                            continue
+                        }
+                        if isKnownXMLPart { throw malformed() }
                         continue
                     }
-                    guard raw.count <= 4 * 1024 * 1024 else { throw malformed() }
                     let xml = String(decoding: raw, as: UTF8.self)
-                    if xml.contains(derivedBadge) ||
-                        xml.contains(legacyDerivedBadge) ||
-                        xml.range(of: #"<(?:OpenWB|MagicWB)Provenance\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                    let hasProvenanceTag = xml.range(
+                        of: #"<(?:OpenWB|MagicWB)Provenance\b"#,
+                        options: [.regularExpression, .caseInsensitive]
+                    ) != nil
+                    if xml.contains(derivedBadge) || xml.contains(legacyDerivedBadge) || hasProvenanceTag {
                         metadata.derived = true
+                    }
+                    if hasProvenanceTag {
+                        // Validate OpenWB/MagicWB provenance regardless of Content-Description so renaming ItemHeaderTag cannot bypass checks.
+                        let doc = try InstrumentXML(xml)
+                        let provenance = try doc.elements("openwbprovenance") + doc.elements("magicwbprovenance")
+                        guard provenance.count == 1,
+                              metadata.provenanceCheck == nil,
+                              let history = provenance.first?.stringValue,
+                              let record = try? JSONSerialization.jsonObject(with: Data(history.utf8)) as? [String: Any],
+                              record["status"] as? String == "DERIVED",
+                              let channels = record["channels"] as? [[String: Any]], channels.count == 1,
+                              let w = channels[0]["width"] as? Int,
+                              let h = channels[0]["height"] as? Int,
+                              let bits = channels[0]["bits"] as? Int,
+                              let sha = channels[0]["outputGraySHA256"] as? String,
+                              sha.count == 64
+                        else {
+                            throw WBError.invalidData("SCN 派生记录不完整或已损坏。")
+                        }
+                        metadata.provenanceCheck = ProvenanceCheck(width: w, height: h, bits: bits, sha256: sha)
+                        if channels[0]["display"] is [String: Any] {
+                            metadata.displayBaked = true
+                        }
                     }
                     if desc == "itemheadertag" {
                         let item = try InstrumentXML(xml)
@@ -321,16 +369,7 @@ enum ExposureCodec {
                            let n = Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
                             expectedChannels = n
                         }
-                        // A display record is present only when the writer applied the LUT to the samples.
-                        let provenance = try item.elements("openwbprovenance") + item.elements("magicwbprovenance")
-                        if provenance.count == 1, let history = provenance.first?.stringValue,
-                           let record = try? JSONSerialization.jsonObject(with: Data(history.utf8)) as? [String: Any],
-                           record["status"] as? String == "DERIVED",
-                           let channels = record["channels"] as? [[String: Any]], channels.count == 1,
-                           channels[0]["display"] is [String: Any] {
-                            metadata.displayBaked = true
-                        }
-                    } else if desc == "imageheader" || desc.isEmpty {
+                    } else if desc == "imageheader" || (desc.isEmpty && mime.lowercased().contains("xml")) {
                         let info = try InstrumentXML(xml)
                         let sizes = try info.elements("size_pix")
                         if desc == "imageheader" || !sizes.isEmpty {

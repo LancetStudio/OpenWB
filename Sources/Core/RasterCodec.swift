@@ -222,6 +222,74 @@ enum RasterCodec {
         var offset = u32(4)
         var remainingPixels = maxPixels
 
+        // Pre-scan all IFD tables and out-of-line tag payloads so corrupted pixel offsets
+        // can never overlap TIFF headers or metadata directories.
+        var reservedRanges: [Range<Int>] = [0..<8]
+        do {
+            var scanSeen = Set<Int>()
+            var scanOffset = offset
+            var scanPages = 0
+            while scanOffset != 0 {
+                guard !scanSeen.contains(scanOffset), scanOffset >= 8, scanOffset + 2 <= src.count else {
+                    throw WBError.invalidData("TIFF 页面目录无效。")
+                }
+                guard scanPages < 512 else { throw WBError.limitExceeded("TIFF 页数过多，请拆分后再导入。") }
+                scanSeen.insert(scanOffset)
+                scanPages += 1
+                let count = u16(scanOffset)
+                let tableEnd = scanOffset + 2 + count * 12
+                guard count <= 4096, tableEnd + 4 <= src.count else {
+                    throw WBError.invalidData("TIFF 目录项超出文件范围。")
+                }
+                reservedRanges.append(scanOffset..<(tableEnd + 4))
+                for idx in 0..<count {
+                    let p = scanOffset + 2 + idx * 12
+                    let type = u16(p + 2)
+                    let len = u32(p + 4)
+                    let elemSize: Int
+                    switch type {
+                    case 1, 2, 6, 7: elemSize = 1
+                    case 3, 8: elemSize = 2
+                    case 4, 9, 11, 13: elemSize = 4
+                    case 5, 10, 12: elemSize = 8
+                    default: elemSize = 0
+                    }
+                    if elemSize > 0, len > 0 {
+                        let (byteLen, ov) = len.multipliedReportingOverflow(by: elemSize)
+                        if !ov, byteLen > 4 {
+                            let valStart = u32(p + 8)
+                            if valStart >= 8, valStart <= src.count - byteLen {
+                                reservedRanges.append(valStart..<(valStart + byteLen))
+                            }
+                        }
+                    }
+                }
+                scanOffset = u32(tableEnd)
+            }
+        }
+        reservedRanges.sort { $0.lowerBound < $1.lowerBound }
+        var mergedReserved: [Range<Int>] = []
+        mergedReserved.reserveCapacity(reservedRanges.count)
+        for r in reservedRanges {
+            if let last = mergedReserved.last, r.lowerBound <= last.upperBound {
+                mergedReserved[mergedReserved.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                mergedReserved.append(r)
+            }
+        }
+        func overlapsReserved(_ range: Range<Int>) -> Bool {
+            var lo = 0, hi = mergedReserved.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if mergedReserved[mid].upperBound <= range.lowerBound {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo < mergedReserved.count && mergedReserved[lo].lowerBound < range.upperBound
+        }
+
         while offset != 0 {
             guard !seenOffsets.contains(offset), offset >= 8, offset + 2 <= src.count else {
                 throw WBError.invalidData("TIFF 页面目录无效。")
@@ -357,6 +425,34 @@ enum RasterCodec {
             var pixels = [UInt16](repeating: 0, count: pixelCount)
             var s = [Int](repeating: 0, count: samples)
 
+            // Pre-validate all block byte ranges: bounds, metadata overlap (O(log R)), and intra-page strip/tile overlap.
+            var pageBlockRanges: [Range<Int>] = []
+            pageBlockRanges.reserveCapacity(totalBlocks)
+            for b in 0..<blocks {
+                let y0 = (b / cols) * bh
+                let ny = min(bh, h - y0)
+                let expectedBytes = rowBytes * (tiled ? bh : ny)
+                for p in 0..<planes {
+                    let k = b + p * blocks
+                    let start = offsets[k]
+                    let len = lengths?[k] ?? expectedBytes
+                    guard start >= 8, len > 0, start <= src.count - len else {
+                        throw WBError.invalidData("TIFF 图像分块已损坏。")
+                    }
+                    let blockRange = start..<(start + len)
+                    if overlapsReserved(blockRange) {
+                        throw WBError.invalidData("TIFF 图像分块偏移与目录元数据重叠，文件已损坏。")
+                    }
+                    pageBlockRanges.append(blockRange)
+                }
+            }
+            pageBlockRanges.sort { $0.lowerBound < $1.lowerBound }
+            for i in 1..<pageBlockRanges.count {
+                if pageBlockRanges[i].lowerBound < pageBlockRanges[i - 1].upperBound {
+                    throw WBError.invalidData("TIFF 图像分块偏移相互重叠，文件已损坏。")
+                }
+            }
+
             for b in 0..<blocks {
                 let x0 = (b % cols) * bw
                 let y0 = (b / cols) * bh
@@ -370,10 +466,8 @@ enum RasterCodec {
                     let k = b + p * blocks
                     let start = offsets[k]
                     let len = lengths?[k] ?? expectedBytes
-                    guard start >= 8, len > 0, start + len <= src.count else {
-                        throw WBError.invalidData("TIFF 图像分块已损坏。")
-                    }
-                    let payload = src.subdata(in: start..<(start + len))
+                    let blockRange = start..<(start + len)
+                    let payload = src.subdata(in: blockRange)
                     switch compression {
                     case 1:
                         guard len >= expectedBytes else { throw WBError.invalidData("TIFF 未压缩分块过短。") }
