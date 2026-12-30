@@ -1631,6 +1631,104 @@ struct VerifyCore {
             precondition((try? ExposureCodec.read(bytes: renamedDescSCN, fileName: "renamed.scn")) == nil,
                          "WB-05 R2: renaming ItemHeaderTag bypassed OpenWBProvenance pixel verification")
         }
+
+        // WB-06: Case-insensitive & >4096-byte TIFF derived descriptions stay derived; simulation TIFFs are rejected.
+        func makeTIFFWithDescription(_ desc: String) -> Data {
+            let descBytes = Data((desc + "\0").utf8)
+            var tiff = Data([0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08])
+            let tagCount: UInt16 = 9
+            let ifdEnd = 8 + 2 + Int(tagCount) * 12 + 4
+            let descOffset = ifdEnd
+            let pixelOffset = descOffset + descBytes.count
+            func addU16(_ v: UInt16) { tiff.append(UInt8(v >> 8)); tiff.append(UInt8(v & 0xFF)) }
+            func addTag(_ t: UInt16, _ ty: UInt16, _ cnt: UInt32, _ val: UInt32) {
+                addU16(t); addU16(ty); tiff.appendUInt32BE(cnt); tiff.appendUInt32BE(val)
+            }
+            addU16(tagCount)
+            addTag(256, 4, 1, 1); addTag(257, 4, 1, 1); addTag(258, 3, 1, 16 << 16); addTag(259, 3, 1, 1 << 16)
+            addTag(262, 3, 1, 1 << 16); addTag(270, 2, UInt32(descBytes.count), UInt32(descOffset))
+            addTag(273, 4, 1, UInt32(pixelOffset)); addTag(278, 4, 1, 1); addTag(279, 4, 1, 2)
+            tiff.appendUInt32BE(0)
+            tiff.append(descBytes)
+            addU16(42)
+            return tiff
+        }
+        let lowerDerived = try WBFileLoader.load(bytes: makeTIFFWithDescription("Open WB derived"), fileName: "lower.tif").frames[0]
+        precondition(lowerDerived.isDerived && !lowerDerived.isUnmodifiedSensorSource, "WB-06: mixed-case derived TIFF lost derived flag")
+        let longDesc = String(repeating: "A", count: 65_537) + " Open WB DERIVED"
+        let longDerived = try WBFileLoader.load(bytes: makeTIFFWithDescription(longDesc), fileName: "long.tif").frames[0]
+        precondition(longDerived.isDerived && !longDerived.isUnmodifiedSensorSource, "WB-06: >4096-byte derived TIFF lost derived flag")
+        precondition((try? RasterCodec.decodeTIFF(makeTIFFWithDescription("Magic WB SIMULATION"))) == nil, "WB-06: Magic WB SIMULATION TIFF accepted")
+        precondition((try? RasterCodec.decodeTIFF(makeTIFFWithDescription("Open WB SIMULATION"))) == nil, "WB-06: Open WB SIMULATION TIFF accepted")
+
+        // WB-07: Tampered inline .openwb gray pixels fail SHA-256 verification; stripped graySHA256 loses native sensor provenance.
+        do {
+            let raw16 = try RasterCodec.writeTIFF(width: 2, height: 1, pixels: [42, 84], bits: 16, markDerived: false)
+            let rawFrame = try WBFileLoader.load(bytes: raw16, fileName: "sensor.tif").frames[0]
+            precondition(rawFrame.isUnmodifiedSensorSource)
+            let proj = try WBProjectCodec.pack(frames: [rawFrame])
+            var obj = try JSONSerialization.jsonObject(with: proj) as! [String: Any]
+            var fArr = obj["frames"] as! [[String: Any]]
+            let tamperedBytes = Data([101, 0, 84, 0])
+            fArr[0]["gray"] = tamperedBytes.base64EncodedString()
+            obj["frames"] = fArr
+            precondition((try? WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: obj), fileName: "tampered.openwb")) == nil,
+                         "WB-07: tampered inline gray pixels passed verification")
+            fArr[0].removeValue(forKey: "graySHA256")
+            obj["frames"] = fArr
+            let stripped = try WBFileLoader.load(bytes: JSONSerialization.data(withJSONObject: obj), fileName: "stripped.openwb").frames[0]
+            precondition(!stripped.isUnmodifiedSensorSource, "WB-07: stripped graySHA256 still claimed unmodified sensor source")
+        }
+
+        // WB-08: Narrow 20x1 blot rotated 90°, saved, reopened, and rotated back preserves laneAnchor.
+        do {
+            let narrowTIFF = try RasterCodec.writeTIFF(width: 20, height: 1, pixels: [UInt16](repeating: 1000, count: 20), bits: 16, markDerived: false)
+            var narrow = try WBFileLoader.load(bytes: narrowTIFF, fileName: "narrow.tif").frames[0]
+            let lane = WBLane(x: 4, end: 16, name: "L1", sample: "S1")
+            narrow.lanes = [lane]
+            narrow.laneAnchor = WBLaneAnchor(width: 20, lanes: [lane], rotationDegrees: 0.0)
+            narrow.rotationDegrees = 90.0
+            narrow.lanes = WBDisplayEngine.projectLanes([lane], fromWidth: 20, toWidth: narrow.displayWidth, fromRotation: 0.0, toRotation: 90.0)
+            precondition(narrow.lanes.isEmpty)
+            let saved = try WBProjectCodec.pack(frames: [narrow])
+            let reopenedNarrow = try WBProjectCodec.unpack(bytes: saved, remainingDecodedBytes: 50_000_000).frames[0]
+            precondition(reopenedNarrow.laneAnchor?.lanes.count == 1, "WB-08: valid clipped laneAnchor was discarded on reopen")
+            let restoredLanes = WBDisplayEngine.projectLanes(
+                reopenedNarrow.laneAnchor!.lanes,
+                fromWidth: reopenedNarrow.laneAnchor!.width,
+                toWidth: 20,
+                fromRotation: reopenedNarrow.laneAnchor!.rotationDegrees,
+                toRotation: 0.0
+            )
+            precondition(restoredLanes.count == 1 && restoredLanes[0].x == 4 && restoredLanes[0].end == 16,
+                         "WB-08: narrow blot lane failed to recover after 90° save/reopen/unrotate")
+        }
+
+        // WB-09: Odd-width 100x10 rotated 5° (width 101) + 180° mirrors [21, 31] exactly to [70, 80].
+        do {
+            let l = WBLane(x: 20, end: 30, name: "A", sample: "")
+            let rot5 = WBDisplayEngine.projectLanes([l], fromWidth: 100, toWidth: 101, fromRotation: 0.0, toRotation: 5.0)
+            let rot185 = WBDisplayEngine.projectLanes([l], fromWidth: 100, toWidth: 101, fromRotation: 0.0, toRotation: -175.0)
+            precondition(rot5.count == 1 && rot5[0].x == 21 && rot5[0].end == 31, "WB-09: 5° lane mismatch")
+            precondition(rot185.count == 1 && rot185[0].x == 70 && rot185[0].end == 80,
+                         "WB-09: odd-width 180° mirror drifted (got [\(rot185.first?.x ?? -1), \(rot185.first?.end ?? -1)])")
+        }
+
+        // WB-10: Duplicate explicit lane UUIDs in .openwb are rejected.
+        do {
+            let dupID = UUID().uuidString
+            var dupObj = try JSONSerialization.jsonObject(with: packed) as! [String: Any]
+            var dupFrames = dupObj["frames"] as! [[String: Any]]
+            var dupLanes = dupFrames[0]["lanes"] as! [[String: Any]]
+            dupLanes[0]["id"] = dupID
+            dupLanes[1]["id"] = dupID
+            dupFrames[0]["lanes"] = dupLanes
+            dupObj["frames"] = dupFrames
+            precondition((try? WBProjectCodec.unpack(
+                bytes: try JSONSerialization.data(withJSONObject: dupObj),
+                remainingDecodedBytes: 50_000_000
+            )) == nil, "WB-10: duplicate lane UUIDs were accepted")
+        }
     }
 
     static func injectPNGExifOrientation(_ png: Data, orientation: UInt16) -> Data {

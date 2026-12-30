@@ -43,10 +43,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+@MainActor
+final class TextUndoObserver: ObservableObject {
+    @Published private(set) var isEditingText = false
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
+
+    private var isRefreshing = false
+    nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
+
+    init() {
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSText.didBeginEditingNotification,
+            NSText.didChangeNotification,
+            NSText.didEndEditingNotification,
+            .NSUndoManagerDidUndoChange,
+            .NSUndoManagerDidRedoChange,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSMenu.didBeginTrackingNotification,
+        ]
+        for name in names {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
+            tokens.append(token)
+        }
+    }
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func refresh() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        let nextEditing: Bool
+        let nextCanUndo: Bool
+        let nextCanRedo: Bool
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            nextEditing = true
+            nextCanUndo = textView.undoManager?.canUndo ?? false
+            nextCanRedo = textView.undoManager?.canRedo ?? false
+        } else {
+            nextEditing = false
+            nextCanUndo = false
+            nextCanRedo = false
+        }
+        if isEditingText != nextEditing { isEditingText = nextEditing }
+        if canUndo != nextCanUndo { canUndo = nextCanUndo }
+        if canRedo != nextCanRedo { canRedo = nextCanRedo }
+    }
+
+    func undoText() {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            textView.undoManager?.undo()
+        }
+        refresh()
+    }
+
+    func redoText() {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            textView.undoManager?.redo()
+        }
+        refresh()
+    }
+}
+
 @main
 struct OpenWBApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var state = AppState()
+    @StateObject private var textUndo = TextUndoObserver()
 
     var body: some Scene {
         Window("OpenWB", id: "main") {
@@ -115,17 +188,31 @@ struct OpenWBApp: App {
             }
 
             CommandGroup(replacing: .undoRedo) {
-                Button("撤销") {
-                    state.undo()
-                }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(!state.canUndo || state.isBusy || !state.canWork)
+                if textUndo.isEditingText {
+                    Button("撤销键入") {
+                        textUndo.undoText()
+                    }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(!textUndo.canUndo)
 
-                Button("重做") {
-                    state.redo()
+                    Button("重做键入") {
+                        textUndo.redoText()
+                    }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!textUndo.canRedo)
+                } else {
+                    Button("撤销") {
+                        state.undo()
+                    }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(!state.canUndo || state.isBusy || !state.canWork)
+
+                    Button("重做") {
+                        state.redo()
+                    }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!state.canRedo || state.isBusy || !state.canWork)
                 }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!state.canRedo || state.isBusy || !state.canWork)
             }
 
             CommandMenu("图像") {

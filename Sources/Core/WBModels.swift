@@ -142,7 +142,7 @@ final class WBZipSource: Sendable {
 
 enum WBAppVersion {
     static var current: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.1"
     }
 }
 
@@ -749,10 +749,11 @@ enum WBDisplayEngine {
         let maxW = Double(toWidth)
         let dx = Double(toWidth - fromWidth) / 2.0
         var projected: [WBLane] = lanes.compactMap { lane in
-            let baseX = flipHorizontal ? (Double(fromWidth) - lane.end) : lane.x
             let span = min(maxW, max(2.0, lane.end - lane.x))
-            let shiftedX = min(maxW - span, max(0.0, (baseX + dx).rounded()))
-            let shiftedEnd = min(maxW, shiftedX + span)
+            let unflippedX = min(maxW - span, max(0.0, (lane.x + dx).rounded()))
+            let unflippedEnd = min(maxW, unflippedX + span)
+            let shiftedX = flipHorizontal ? (maxW - unflippedEnd) : unflippedX
+            let shiftedEnd = flipHorizontal ? (maxW - unflippedX) : unflippedEnd
             guard shiftedEnd - shiftedX >= 2.0 else { return nil }
             var updated = lane
             updated.x = shiftedX
@@ -1555,6 +1556,7 @@ enum WBProjectCodec {
                 }
             } else {
                 dict["gray"] = encodeUInt16Base64(f.rawPixels)
+                dict["graySHA256"] = ZlibCodec.sha256Hex(f.rawPixels)
                 dict["nativeGray16"] = f.isUnmodifiedSensorSource
             }
             if let m = f.marker {
@@ -1805,9 +1807,18 @@ enum WBProjectCodec {
                 guard usedBudget <= remainingDecodedBytes else {
                     throw WBError.limitExceeded("项目图像总内存超限。")
                 }
+                var verifiedGrayHash = false
+                if let rawGrayHash = d["graySHA256"], !(rawGrayHash is NSNull) {
+                    guard let grayHash = rawGrayHash as? String,
+                          grayHash.lowercased() == ZlibCodec.sha256Hex(pixels) else {
+                        throw WBError.verificationFailed("项目内嵌图像像素校验失败，文件可能已损坏或被修改。")
+                    }
+                    verifiedGrayHash = true
+                }
                 page = DecodedRasterPage(width: w, height: h, pixels: pixels, bits: bits, label: "", isDerived: derived)
-                // Older inline projects lack the source color model. Bit depth alone cannot prove original grayscale.
-                page.isNativeGray16 = bits == 16 && (d["nativeGray16"] as? Bool) == true
+                // Older inline projects lack the source color model or pixel integrity hash.
+                // Bit depth alone cannot prove unmodified original grayscale.
+                page.isNativeGray16 = bits == 16 && !derived && verifiedGrayHash && (d["nativeGray16"] as? Bool) == true
                 if let initial = d["initial"] as? [String: Any] {
                     let ilo = Int(try num(initial, "lo", 0, 65_534))
                     let ihi = Int(try num(initial, "hi", Double(ilo + 1), 65_535))
@@ -1846,11 +1857,17 @@ enum WBProjectCodec {
             var lanesHadExplicitIDs = false
             if let rawLanes = d["lanes"] as? [[String: Any]] {
                 guard rawLanes.count <= 1024 else { throw WBError.invalidData("项目中的泳道数超过 1024。") }
+                var seenLaneIDs = Set<UUID>()
                 frame.lanes = try rawLanes.map { l in
                     let lx = try num(l, "x", 0, dispW)
                     let lend = try num(l, "end", lx, dispW)
                     let parsedID = (l["id"] as? String).flatMap(UUID.init(uuidString:))
-                    if parsedID != nil { lanesHadExplicitIDs = true }
+                    if let parsedID {
+                        lanesHadExplicitIDs = true
+                        guard seenLaneIDs.insert(parsedID).inserted else {
+                            throw WBError.invalidData("项目中包含重复的泳道 ID。")
+                        }
+                    }
                     return WBLane(
                         id: parsedID ?? UUID(),
                         x: lx,
@@ -1868,11 +1885,17 @@ enum WBProjectCodec {
                     : 0.0
                 guard anchorLanes.count <= 1024 else { throw WBError.invalidData("项目中的泳道数超过 1024。") }
                 var anchorHadExplicitIDs = false
+                var seenAnchorIDs = Set<UUID>()
                 var parsed = try anchorLanes.map { l in
                     let lx = try num(l, "x", 0, Double(anchorW))
                     let lend = try num(l, "end", lx, Double(anchorW))
                     let parsedID = (l["id"] as? String).flatMap(UUID.init(uuidString:))
-                    if parsedID != nil { anchorHadExplicitIDs = true }
+                    if let parsedID {
+                        anchorHadExplicitIDs = true
+                        guard seenAnchorIDs.insert(parsedID).inserted else {
+                            throw WBError.invalidData("项目中包含重复的泳道锚点 ID。")
+                        }
+                    }
                     return WBLane(
                         id: parsedID ?? UUID(),
                         x: lx,
@@ -1882,46 +1905,46 @@ enum WBProjectCodec {
                     )
                 }
                 if !parsed.isEmpty {
-                    // Discard any stale laneAnchor whose lane count differs from current lanes so deleted lanes cannot resurrect.
-                    if parsed.count != frame.lanes.count {
+                    let projected = WBDisplayEngine.projectLanes(
+                        parsed,
+                        fromWidth: anchorW,
+                        toWidth: frame.displayWidth,
+                        fromRotation: anchorRot,
+                        toRotation: frame.rotationDegrees
+                    )
+                    // Discard any stale laneAnchor whose projected visible lanes do not match current lanes,
+                    // while preserving anchors whose lanes are temporarily clipped at narrow rotated widths (e.g. 20x1 rotated 90°).
+                    if projected.count != frame.lanes.count {
                         parsed = []
                     } else if !lanesHadExplicitIDs && !anchorHadExplicitIDs {
                         // Legacy projects saved lanes and laneAnchor without UUIDs: realign matching IDs by projection.
-                        let projected = WBDisplayEngine.projectLanes(
-                            parsed,
-                            fromWidth: anchorW,
-                            toWidth: frame.displayWidth,
-                            fromRotation: anchorRot,
-                            toRotation: frame.rotationDegrees
-                        )
-                        if projected.count == frame.lanes.count {
-                            var usedLaneIndices = Set<Int>()
-                            var allMatched = true
-                            for i in parsed.indices {
-                                if let matchIdx = frame.lanes.indices.first(where: { j in
-                                    !usedLaneIndices.contains(j)
-                                        && abs(frame.lanes[j].x - projected[i].x) <= 1.0
-                                        && abs(frame.lanes[j].end - projected[i].end) <= 1.0
-                                        && frame.lanes[j].name == parsed[i].name
-                                        && frame.lanes[j].sample == parsed[i].sample
-                                }) {
-                                    parsed[i].id = frame.lanes[matchIdx].id
-                                    usedLaneIndices.insert(matchIdx)
-                                } else {
-                                    allMatched = false
-                                    break
-                                }
+                        var usedLaneIndices = Set<Int>()
+                        var allMatched = true
+                        for proj in projected {
+                            if let matchIdx = frame.lanes.indices.first(where: { j in
+                                !usedLaneIndices.contains(j)
+                                    && abs(frame.lanes[j].x - proj.x) <= 1.0
+                                    && abs(frame.lanes[j].end - proj.end) <= 1.0
+                                    && frame.lanes[j].name == proj.name
+                                    && frame.lanes[j].sample == proj.sample
+                            }), let anchorIdx = parsed.firstIndex(where: { $0.id == proj.id }) {
+                                parsed[anchorIdx].id = frame.lanes[matchIdx].id
+                                usedLaneIndices.insert(matchIdx)
+                            } else {
+                                allMatched = false
+                                break
                             }
-                            if !allMatched {
-                                parsed = []
-                            }
-                        } else {
+                        }
+                        if !allMatched {
                             parsed = []
                         }
                     } else {
                         let laneIDs = Set(frame.lanes.map(\.id))
+                        let projectedIDs = Set(projected.map(\.id))
                         let anchorIDs = Set(parsed.map(\.id))
-                        if laneIDs.count != frame.lanes.count || anchorIDs != laneIDs {
+                        if laneIDs.count != frame.lanes.count
+                            || anchorIDs.count != parsed.count
+                            || projectedIDs != laneIDs {
                             parsed = []
                         }
                     }

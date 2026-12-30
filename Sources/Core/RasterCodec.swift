@@ -529,17 +529,29 @@ enum RasterCodec {
                 }
             }
 
-            func readASCIIField(_ tag: Int) -> String? {
-                guard let p = fields[tag], u16(p + 2) == 2 else { return nil }
+            func readASCIIField(_ tag: Int) -> (value: String?, unreadable: Bool) {
+                guard let p = fields[tag] else { return (nil, false) }
+                let type = u16(p + 2)
                 let len = u32(p + 4)
-                guard len > 0, len <= 4096 else { return nil }
+                if len == 0 { return ("", false) }
+                guard (type == 2 || type == 1 || type == 7), len <= 4 * 1024 * 1024 else { return (nil, true) }
                 let start = (len <= 4) ? (p + 8) : u32(p + 8)
-                guard start >= 0, start + len <= src.count else { return nil }
+                guard start >= 0, start + len <= src.count else { return (nil, true) }
                 let raw = src.subdata(in: start..<(start + len))
-                return String(decoding: raw, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\0 \r\n\t"))
+                let text = String(decoding: raw, as: UTF8.self)
+                    .replacingOccurrences(of: "\0", with: " ")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \r\n\t"))
+                return (text, false)
             }
-            let imageDesc = readASCIIField(270) ?? ""
-            let isDerivedTIFF = imageDesc.contains("Open WB DERIVED") || imageDesc.contains("Magic WB DERIVED")
+            let descField = readASCIIField(270)
+            let imageDesc = descField.value ?? ""
+            let imageDescLower = imageDesc.lowercased()
+            if imageDescLower.contains("open wb simulation") || imageDescLower.contains("magic wb simulation") {
+                throw WBError.invalidData("这是旧版绘图预览，无法作为曝光图导入。")
+            }
+            let isDerivedTIFF = descField.unreadable
+                || imageDescLower.contains("open wb derived")
+                || imageDescLower.contains("magic wb derived")
 
             let oriented = applyOrientation(width: w, height: h, pixels: pixels, orientation: orientation)
             pages.append(DecodedRasterPage(
@@ -548,7 +560,7 @@ enum RasterCodec {
                 pixels: oriented.pixels,
                 bits: isPalette ? 16 : max(8, depth),
                 label: "第 \(pages.count + 1) 页",
-                windowRange: imageDesc == displayTIFFDescription ? (0, 65_535) : nil,
+                windowRange: imageDesc.caseInsensitiveCompare(displayTIFFDescription) == .orderedSame ? (0, 65_535) : nil,
                 isDerived: isDerivedTIFF,
                 isNativeGray16: depth == 16 && samples == 1 && photo == 1
             ))
