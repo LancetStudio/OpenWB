@@ -9,7 +9,7 @@ struct OpenWBSettingsView: View {
 
     private var versionString: String {
         let short = WBAppVersion.current
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "19"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "21"
         return "\(short) (\(build))"
     }
 
@@ -44,16 +44,22 @@ struct OpenWBSettingsView: View {
                         Text("授权状态")
                         Spacer()
                         Text(storeStatusText)
-                            .foregroundStyle(store.access.allowsWork(at: Date()) ? .green : .secondary)
+                            .foregroundStyle(store.canWorkNow ? .green : .secondary)
                     }
-                    HStack(spacing: 10) {
-                        CapsuleAction("查看试用与购买…") {
-                            showingStoreOffer = true
+                    if store.access == .lifetime {
+                        Text("已永久解锁全部功能，无订阅限制，全部图像处理均在本机离线完成。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 10) {
+                            CapsuleAction("查看试用与购买…") {
+                                showingStoreOffer = true
+                            }
+                            CapsuleAction("恢复购买") {
+                                Task { await store.restore() }
+                            }
+                            .disabled(store.busy)
                         }
-                        CapsuleAction("恢复购买") {
-                            Task { await store.restore() }
-                        }
-                        .disabled(store.busy)
                     }
                 }
                 .sheet(isPresented: $showingStoreOffer) {

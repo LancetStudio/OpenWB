@@ -1,4 +1,9 @@
+import Combine
 import Foundation
+
+private final class StoreChangeCounter: @unchecked Sendable {
+    var count = 0
+}
 
 @main
 struct VerifyStore {
@@ -67,6 +72,41 @@ struct VerifyStore {
         withdrawn.merge(order(StoreID.trial, 0, first, revoked: true))
         precondition(withdrawn.access(at: first) == .expired)
 
-        print("PASS: StoreKit trial boundary, account scope isolation, rollback, refund tombstones, replay & repurchase")
+        // 6. StorePurchases pure read-only canWorkNow vs imperative reconcile/allowsWork
+        precondition(StorePurchases.evaluateCanWork(access: .lifetime, appRejected: false, at: first))
+        precondition(!StorePurchases.evaluateCanWork(access: .lifetime, appRejected: true, at: first))
+        precondition(StorePurchases.evaluateCanWork(access: .trial(until: end), appRejected: false, at: halfway))
+        precondition(!StorePurchases.evaluateCanWork(access: .trial(until: end), appRejected: true, at: halfway))
+        precondition(!StorePurchases.evaluateCanWork(access: .trial(until: end), appRejected: false, at: end))
+        precondition(!StorePurchases.evaluateCanWork(access: .checking, appRejected: false, at: first))
+        precondition(!StorePurchases.evaluateCanWork(access: .locked, appRejected: false, at: first))
+        precondition(!StorePurchases.evaluateCanWork(access: .expired, appRejected: false, at: first))
+        precondition(!StorePurchases.evaluateCanWork(access: .revoked, appRejected: false, at: first))
+
+        MainActor.assumeIsolated {
+            let store = StorePurchases()
+            let changes = StoreChangeCounter()
+            let cancellable = store.objectWillChange.sink { _ in
+                changes.count += 1
+            }
+            defer { cancellable.cancel() }
+
+            precondition(store.access == .checking && !store.appRejected)
+            precondition(!store.canWorkNow)
+            precondition(store.access == .checking && changes.count == 0, "canWorkNow must be pure and non-mutating")
+            precondition(!store.allowsWork())
+            precondition(store.access == .checking && changes.count == 0)
+
+            _ = store.reconcile()
+            precondition(store.access == .locked && changes.count == 1)
+            precondition(!store.canWorkNow && changes.count == 1)
+            precondition(!store.allowsWork() && changes.count == 1)
+
+            // Outside the App Store bundle, start() marks appRejected synchronously without touching StoreKit/Keychain.
+            store.start()
+            precondition(store.appRejected && store.access == .locked && !store.canWorkNow && !store.allowsWork())
+        }
+
+        print("PASS: StoreKit trial boundary, account scope isolation, rollback, refund tombstones, replay, repurchase & pure canWorkNow")
     }
 }

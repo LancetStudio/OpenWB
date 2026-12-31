@@ -142,7 +142,7 @@ final class WBZipSource: Sendable {
 
 enum WBAppVersion {
     static var current: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.2"
     }
 }
 
@@ -1513,7 +1513,7 @@ enum WBProjectCodec {
                 },
             ]
             if rotDeg != 0.0 {
-                dict["rotDeg"] = NSDecimalNumber(string: String(format: "%.1f", rotDeg))
+                dict["rotDeg"] = NSDecimalNumber(string: String(format: "%.1f", rotDeg), locale: Locale(identifier: "en_US_POSIX"))
                 needsV4 = true
             }
             if let anchor = f.laneAnchor, !anchor.lanes.isEmpty {
@@ -1528,7 +1528,7 @@ enum WBProjectCodec {
                     },
                 ]
                 if anchorRot != 0.0 {
-                    anchorDict["rotDeg"] = NSDecimalNumber(string: String(format: "%.1f", anchorRot))
+                    anchorDict["rotDeg"] = NSDecimalNumber(string: String(format: "%.1f", anchorRot), locale: Locale(identifier: "en_US_POSIX"))
                 }
                 dict["laneAnchor"] = anchorDict
                 needsV4 = true

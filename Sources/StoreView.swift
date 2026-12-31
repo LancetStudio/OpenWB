@@ -9,7 +9,7 @@ struct StoreWorkspace: View {
 
     var body: some View {
         Group {
-            if store.access.allowsWork(at: Date()) {
+            if store.canWorkNow {
                 ContentView(state: state)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if case .trial(let end) = store.access {
@@ -76,6 +76,11 @@ struct StoreOffer: View {
                 Text(title).font(.title2.bold())
                 if store.access == .checking {
                     ProgressView().controlSize(.small)
+                } else if store.access == .lifetime {
+                    Label("已永久解锁全部功能，无订阅限制。", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    Text("全部图像处理与导出均在本机离线完成，无需再次购买。")
+                        .foregroundStyle(.secondary)
                 } else {
                     if store.access == .locked {
                         Text("确认领取后可使用全部功能 72 小时，试用结束不会自动扣费。")
@@ -115,15 +120,17 @@ struct StoreOffer: View {
             .padding(22)
             .workspaceSurface()
 
-            if let notice = store.notice {
+            if store.access != .lifetime, let notice = store.notice {
                 Text(notice).foregroundStyle(.secondary)
             }
 
             HStack(spacing: 24) {
-                Button("恢复购买") { Task { await store.restore() } }
-                Button("重新检查") {
-                    store.loadCatalog()
-                    Task { await store.refresh() }
+                if store.access != .lifetime {
+                    Button("恢复购买") { Task { await store.restore() } }
+                    Button("重新检查") {
+                        store.loadCatalog()
+                        Task { await store.refresh() }
+                    }
                 }
                 if let dismiss {
                     Button("返回工作区", action: dismiss).keyboardShortcut(.cancelAction)

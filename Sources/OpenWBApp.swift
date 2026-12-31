@@ -1,9 +1,13 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var pendingURLs: [URL] = []
     weak var sharedState: AppState?
+    weak var mainWindow: NSWindow?
+    private var mainWindowProxy: MainWindowDelegateProxy?
+    var openMainWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -14,12 +18,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         Task { @MainActor in
             if let state = self.sharedState {
+                self.ensureMainWindowVisible()
                 state.openURLs(urls)
-                NSApp.activate()
             } else {
                 self.pendingURLs.append(contentsOf: urls)
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag || mainWindow?.isVisible != true {
+            ensureMainWindowVisible()
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -27,14 +38,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let proceed = MainActor.assumeIsolated { () -> Bool in
-            guard let state = sharedState, state.hasDirtyFrames else { return true }
-            return state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 OpenWB")
+        guard let state = sharedState else { return .terminateNow }
+        if state.isBusy {
+            presentBusyTerminationAlert(for: state, actionLabel: "退出 OpenWB")
+            return .terminateCancel
         }
-        return proceed ? .terminateNow : .terminateCancel
+        guard state.hasDirtyFrames else { return .terminateNow }
+        guard state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 OpenWB") else {
+            return .terminateCancel
+        }
+        if state.isBusy {
+            presentBusyTerminationAlert(for: state, actionLabel: "退出 OpenWB")
+            return .terminateCancel
+        }
+        return .terminateNow
     }
 
-    @MainActor
+    func presentBusyTerminationAlert(for state: AppState, actionLabel: String) {
+        NSSound.beep()
+        let task = state.busyLabel
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "…"))
+        let detail = task.isEmpty
+            ? "请等待当前保存、导入或导出操作完成后再\(actionLabel)。"
+            : "「\(task)」正在进行中，请等待完成后再\(actionLabel)。"
+        state.showBanner(detail)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "正在处理文件，暂时无法\(actionLabel)"
+        alert.informativeText = detail
+        alert.addButton(withTitle: "好")
+        _ = alert.runModal()
+    }
+
+    func attachMainWindow(_ window: NSWindow) {
+        mainWindow = window
+        if window.delegate === mainWindowProxy || window.delegate is MainWindowDelegateProxy {
+            return
+        }
+        let proxy = MainWindowDelegateProxy(appDelegate: self, originalDelegate: window.delegate)
+        mainWindowProxy = proxy
+        window.delegate = proxy
+    }
+
+    func ensureMainWindowVisible() {
+        if let win = mainWindow {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+                win.makeKeyAndOrderFront(nil)
+            } else if win.isVisible {
+                win.makeKeyAndOrderFront(nil)
+            } else if let openMainWindow {
+                openMainWindow()
+            } else {
+                win.makeKeyAndOrderFront(nil)
+            }
+        } else if let openMainWindow {
+            openMainWindow()
+        }
+        NSApp.activate()
+    }
+
     func flushPendingURLs() {
         guard let state = sharedState, !pendingURLs.isEmpty else { return }
         let urls = pendingURLs
@@ -44,16 +108,148 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @MainActor
+private final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
+    weak var appDelegate: AppDelegate?
+    nonisolated(unsafe) weak var originalDelegate: (any NSWindowDelegate)?
+
+    init(appDelegate: AppDelegate, originalDelegate: (any NSWindowDelegate)?) {
+        self.appDelegate = appDelegate
+        self.originalDelegate = originalDelegate
+        super.init()
+    }
+
+    nonisolated override func responds(to aSelector: Selector!) -> Bool {
+        if aSelector == #selector(NSWindowDelegate.windowShouldClose(_:)) {
+            return true
+        }
+        if super.responds(to: aSelector) {
+            return true
+        }
+        return originalDelegate?.responds(to: aSelector) ?? false
+    }
+
+    nonisolated override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        if aSelector != #selector(NSWindowDelegate.windowShouldClose(_:)),
+           let originalDelegate,
+           originalDelegate.responds(to: aSelector) {
+            return originalDelegate
+        }
+        return super.forwardingTarget(for: aSelector)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let allowOriginal = originalDelegate?.windowShouldClose?(sender) ?? true
+        guard allowOriginal else { return false }
+        guard let state = appDelegate?.sharedState else { return true }
+        if state.isBusy {
+            appDelegate?.presentBusyTerminationAlert(for: state, actionLabel: "关闭窗口")
+            return false
+        }
+        guard state.hasDirtyFrames else { return true }
+        let discard = state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "关闭窗口")
+        if discard {
+            if state.isBusy {
+                appDelegate?.presentBusyTerminationAlert(for: state, actionLabel: "关闭窗口")
+                return false
+            }
+            // User explicitly chose to discard unsaved edits; clear workspace so app termination does not double-prompt.
+            state.clearWorkspace(confirmed: true)
+        }
+        return discard
+    }
+}
+
+private struct MainWindowAccessor: NSViewRepresentable {
+    let onWindow: @MainActor (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> WindowObserverNSView {
+        let view = WindowObserverNSView()
+        view.onWindow = onWindow
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowObserverNSView, context: Context) {
+        nsView.onWindow = onWindow
+        if let window = nsView.window {
+            onWindow(window)
+        }
+    }
+
+    final class WindowObserverNSView: NSView {
+        var onWindow: (@MainActor (NSWindow) -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                onWindow?(window)
+            }
+        }
+    }
+}
+
+private struct MainWindowOpenerCapture: View {
+    @Environment(\.openWindow) private var openWindow
+    let appDelegate: AppDelegate
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .onAppear {
+                let action = openWindow
+                appDelegate.openMainWindow = { action(id: "main") }
+            }
+    }
+}
+
+@MainActor
 final class TextUndoObserver: ObservableObject {
     @Published private(set) var isEditingText = false
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
+    private(set) var isUndoingOrRedoing = false
+    var onUndoRedoStateChange: (@MainActor (Bool) -> Void)?
 
     private var isRefreshing = false
+    private var manualUndoRedoDepth = 0
+    private var activeTextUndoManagerIDs: [ObjectIdentifier] = []
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
 
     init() {
         let nc = NotificationCenter.default
+        let willNames: [Notification.Name] = [
+            .NSUndoManagerWillUndoChange,
+            .NSUndoManagerWillRedoChange,
+        ]
+        for name in willNames {
+            let token = nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                guard Thread.isMainThread else { return }
+                let senderID = (note.object as? AnyObject).map(ObjectIdentifier.init)
+                MainActor.assumeIsolated {
+                    self?.handleUndoManagerChange(senderID: senderID, isStarting: true)
+                }
+            }
+            tokens.append(token)
+        }
+        let didSyncNames: [Notification.Name] = [
+            .NSUndoManagerDidUndoChange,
+            .NSUndoManagerDidRedoChange,
+        ]
+        for name in didSyncNames {
+            let token = nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                guard Thread.isMainThread else { return }
+                let senderID = (note.object as? AnyObject).map(ObjectIdentifier.init)
+                MainActor.assumeIsolated {
+                    self?.handleUndoManagerChange(senderID: senderID, isStarting: false)
+                }
+            }
+            tokens.append(token)
+        }
+
         let names: [Notification.Name] = [
             NSText.didBeginEditingNotification,
             NSText.didChangeNotification,
@@ -75,6 +271,30 @@ final class TextUndoObserver: ObservableObject {
     deinit {
         for token in tokens {
             NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func updateUndoingOrRedoingState() {
+        let next = manualUndoRedoDepth > 0 || !activeTextUndoManagerIDs.isEmpty
+        if isUndoingOrRedoing != next {
+            isUndoingOrRedoing = next
+            onUndoRedoStateChange?(next)
+        }
+    }
+
+    private func handleUndoManagerChange(senderID: ObjectIdentifier?, isStarting: Bool) {
+        guard let senderID else { return }
+        if isStarting {
+            guard let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                  textView.isEditable,
+                  let um = textView.undoManager,
+                  ObjectIdentifier(um) == senderID
+            else { return }
+            activeTextUndoManagerIDs.append(senderID)
+            updateUndoingOrRedoingState()
+        } else if let idx = activeTextUndoManagerIDs.lastIndex(of: senderID) {
+            activeTextUndoManagerIDs.remove(at: idx)
+            updateUndoingOrRedoingState()
         }
     }
 
@@ -102,6 +322,12 @@ final class TextUndoObserver: ObservableObject {
 
     func undoText() {
         if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            manualUndoRedoDepth += 1
+            updateUndoingOrRedoingState()
+            defer {
+                manualUndoRedoDepth -= 1
+                updateUndoingOrRedoingState()
+            }
             textView.undoManager?.undo()
         }
         refresh()
@@ -109,6 +335,12 @@ final class TextUndoObserver: ObservableObject {
 
     func redoText() {
         if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            manualUndoRedoDepth += 1
+            updateUndoingOrRedoingState()
+            defer {
+                manualUndoRedoDepth -= 1
+                updateUndoingOrRedoingState()
+            }
             textView.undoManager?.redo()
         }
         refresh()
@@ -130,8 +362,18 @@ struct OpenWBApp: App {
                 ContentView(state: state)
                 #endif
             }
+            .background {
+                MainWindowAccessor { window in
+                    appDelegate.attachMainWindow(window)
+                }
+                MainWindowOpenerCapture(appDelegate: appDelegate)
+            }
             .onAppear {
-                appDelegate.sharedState = state
+                let appState = state
+                appDelegate.sharedState = appState
+                textUndo.onUndoRedoStateChange = { [weak appState] active in
+                    appState?.isPerformingTextFieldUndoRedo = active
+                }
                 appDelegate.flushPendingURLs()
             }
         }
@@ -346,11 +588,19 @@ struct OpenWBApp: App {
         }
 
         Settings {
-            #if OPENWB_APPSTORE
-            OpenWBSettingsView(state: state, store: state.store)
-            #else
-            OpenWBSettingsView(state: state)
-            #endif
+            Group {
+                #if OPENWB_APPSTORE
+                OpenWBSettingsView(state: state, store: state.store)
+                #else
+                OpenWBSettingsView(state: state)
+                #endif
+            }
+            .background {
+                MainWindowOpenerCapture(appDelegate: appDelegate)
+            }
+            .onAppear {
+                appDelegate.sharedState = state
+            }
         }
     }
 }

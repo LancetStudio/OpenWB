@@ -324,8 +324,14 @@ private struct FrameRowView: View {
 // MARK: - Right Inspector (Dual Tab: Display & Marker / Lanes & Export)
 
 struct WBInspectorView: View {
+    private enum LaneFieldFocus: Hashable {
+        case lane(UUID, WBLaneTextField)
+    }
+
     @ObservedObject var state: AppState
     @State private var sliderRotationToken: Int? = nil
+    @State private var sliderSessionInvalidated = false
+    @FocusState private var focusedLaneField: LaneFieldFocus?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -504,6 +510,7 @@ struct WBInspectorView: View {
             HStack(spacing: 10) {
                 RotationDialView(
                     degrees: frame.rotationDegrees,
+                    isSessionActive: state.isAdjustingRotation,
                     onBeginDrag: { state.beginRotationDrag() },
                     onChange: { deg, token in state.setRotation(deg, continuous: true, sessionToken: token) },
                     onEndDrag: { token in state.endRotationDrag(sessionToken: token) },
@@ -538,41 +545,62 @@ struct WBInspectorView: View {
                     value: Binding(
                         get: { frame.rotationDegrees },
                         set: { rawVal in
+                            guard !sliderSessionInvalidated else { return }
                             let shiftDown = NSEvent.modifierFlags.contains(.shift)
                             let target = shiftDown ? (rawVal / 15.0).rounded() * 15.0 : rawVal
-                            state.setRotation(target, continuous: true, sessionToken: sliderRotationToken)
+                            if let tok = sliderRotationToken {
+                                state.setRotation(target, continuous: true, sessionToken: tok)
+                            } else {
+                                state.setRotation(target, continuous: false)
+                            }
                         }
                     ),
                     in: -180...180,
                     onEditingChanged: { editing in
                         if editing {
+                            sliderSessionInvalidated = false
                             sliderRotationToken = state.beginRotationDrag()
                         } else {
                             let tok = sliderRotationToken
                             sliderRotationToken = nil
-                            state.endRotationDrag(sessionToken: tok)
+                            sliderSessionInvalidated = false
+                            if let tok {
+                                state.endRotationDrag(sessionToken: tok)
+                            }
                         }
                     }
                 )
                 .onDisappear {
                     if let tok = sliderRotationToken {
                         sliderRotationToken = nil
+                        sliderSessionInvalidated = false
                         state.endRotationDrag(sessionToken: tok)
+                    } else {
+                        sliderSessionInvalidated = false
                     }
                 }
                 .onChange(of: state.isAdjustingRotation) { _, adjusting in
-                    if !adjusting { sliderRotationToken = nil }
+                    if !adjusting && sliderRotationToken != nil {
+                        // Keep stale non-nil token and mark invalidated until physical drag ends.
+                        sliderSessionInvalidated = true
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
                     if let tok = sliderRotationToken {
                         sliderRotationToken = nil
+                        sliderSessionInvalidated = false
                         state.endRotationDrag(sessionToken: tok)
+                    } else {
+                        sliderSessionInvalidated = false
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                     if let tok = sliderRotationToken {
                         sliderRotationToken = nil
+                        sliderSessionInvalidated = false
                         state.endRotationDrag(sessionToken: tok)
+                    } else {
+                        sliderSessionInvalidated = false
                     }
                 }
                 .accessibilityLabel("自由旋转角度")
@@ -791,13 +819,15 @@ struct WBInspectorView: View {
                             .controlSize(.small)
                             .frame(minWidth: 28)
 
-                            TextField("条带名称", text: laneTextBinding(lane.id, \.name))
+                            TextField("条带名称", text: laneTextBinding(lane.id, .name))
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
+                                .focused($focusedLaneField, equals: .lane(lane.id, .name))
 
-                            TextField("样本信息", text: laneTextBinding(lane.id, \.sample))
+                            TextField("样本信息", text: laneTextBinding(lane.id, .sample))
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
+                                .focused($focusedLaneField, equals: .lane(lane.id, .sample))
 
                             Button(role: .destructive) {
                                 state.deleteLane(id: lane.id)
@@ -817,30 +847,26 @@ struct WBInspectorView: View {
                 }
             }
         }
+        .onChange(of: focusedLaneField) { _, next in
+            if case .lane(let laneID, let field) = next {
+                state.beginLaneTextEdit(laneID: laneID, field: field)
+            } else {
+                state.endLaneTextEdit()
+            }
+        }
+        .onDisappear {
+            state.endLaneTextEdit()
+        }
     }
 
-    private func laneTextBinding(_ laneID: UUID, _ field: WritableKeyPath<WBLane, String>) -> Binding<String> {
+    private func laneTextBinding(_ laneID: UUID, _ field: WBLaneTextField) -> Binding<String> {
         Binding(
-            get: { state.activeFrame?.lanes.first(where: { $0.id == laneID })?[keyPath: field] ?? "" },
+            get: {
+                guard let lane = state.activeFrame?.lanes.first(where: { $0.id == laneID }) else { return "" }
+                return lane[keyPath: field.keyPath]
+            },
             set: { val in
-                let value = String(val.prefix(120))
-                guard let lane = state.activeFrame?.lanes.first(where: { $0.id == laneID }),
-                      lane[keyPath: field] != value else { return }
-                state.mutateActive { f in
-                    if let i = f.lanes.firstIndex(where: { $0.id == laneID }) {
-                        f.lanes[i][keyPath: field] = value
-                    }
-                    if let anchor = f.laneAnchor {
-                        if let j = anchor.lanes.firstIndex(where: { $0.id == laneID }) {
-                            var updated = anchor.lanes
-                            updated[j][keyPath: field] = value
-                            f.laneAnchor = WBLaneAnchor(width: anchor.width, lanes: updated, rotationDegrees: anchor.rotationDegrees)
-                        } else {
-                            // Unmatched legacy anchor: invalidate on explicit user rename so stale labels cannot return.
-                            f.laneAnchor = nil
-                        }
-                    }
-                }
+                state.updateLaneText(laneID: laneID, field: field, value: val)
             }
         )
     }
@@ -874,14 +900,16 @@ struct WBInspectorView: View {
 
 private struct RotationDialView: View {
     let degrees: Double
+    let isSessionActive: Bool
     let onBeginDrag: () -> Int
     let onChange: (Double, Int) -> Void
     let onEndDrag: (Int) -> Void
     let onReset: () -> Void
 
     @State private var sessionToken: Int? = nil
+    @GestureState private var isDialDragging = false
 
-    private var isDragging: Bool { sessionToken != nil }
+    private var isDragging: Bool { sessionToken != nil && isSessionActive }
 
     var body: some View {
         let size: CGFloat = 42
@@ -927,6 +955,9 @@ private struct RotationDialView: View {
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 1)
+                .updating($isDialDragging) { _, active, _ in
+                    active = true
+                }
                 .onChanged { value in
                     let tok: Int
                     if let existing = sessionToken {
@@ -950,6 +981,12 @@ private struct RotationDialView: View {
                     }
                 }
         )
+        .onChange(of: isDialDragging) { _, active in
+            if !active, let tok = sessionToken {
+                sessionToken = nil
+                onEndDrag(tok)
+            }
+        }
         .onDisappear {
             if let tok = sessionToken {
                 sessionToken = nil

@@ -137,6 +137,7 @@ struct StoreOwner: Hashable, Sendable {
 @MainActor
 final class StorePurchases: ObservableObject {
     @Published private(set) var access: StoreAccess = .checking
+    @Published private(set) var appRejected = false
     @Published private(set) var products: [String: Product] = [:]
     @Published private(set) var busy = false
     @Published private(set) var notice: String?
@@ -146,7 +147,6 @@ final class StorePurchases: ObservableObject {
     private var record = StoreRecord()
     private var keychainWritable = true
     private var started = false
-    private var appRejected = false
     private var revision = 0
     private var catalogRevision = 0
     private var expiryTimer: Task<Void, Never>?
@@ -435,10 +435,21 @@ final class StorePurchases: ObservableObject {
         return safeToFinish
     }
 
+    nonisolated static func evaluateCanWork(access: StoreAccess, appRejected: Bool, at now: Date) -> Bool {
+        !appRejected && access.allowsWork(at: now)
+    }
+
+    /// Pure, non-mutating entitlement check safe for SwiftUI `Scene.body` and `View.body`.
+    /// Performs zero Keychain/file I/O and mutates no `@Published` properties.
+    var canWorkNow: Bool {
+        Self.evaluateCanWork(access: access, appRejected: appRejected, at: Date())
+    }
+
+    /// Explicit imperative boundary check that reconciles expiry/persistence before checking access.
     func allowsWork() -> Bool {
         guard !appRejected, access != .checking else { return false }
         reconcile()
-        return !appRejected && access.allowsWork(at: Date())
+        return canWorkNow
     }
 
     private func receive(_ result: VerificationResult<Transaction>) async {

@@ -6,7 +6,7 @@ OpenWB 用于在 Mac 上离线查看与整理 Western Blot 原始曝光图，支
 
 ## 下载与安装
 
-[下载 OpenWB 2.1.1（通用 DMG）](https://github.com/LancetStudio/OpenWB/releases/download/v2.1.1/OpenWB-2.1.1-macOS-universal-unsigned.dmg) · [SHA-256 校验值](https://github.com/LancetStudio/OpenWB/releases/download/v2.1.1/SHA256SUMS.txt)
+[下载 OpenWB 2.1.2（通用 DMG）](https://github.com/LancetStudio/OpenWB/releases/download/v2.1.2/OpenWB-2.1.2-macOS-universal-unsigned.dmg) · [SHA-256 校验值](https://github.com/LancetStudio/OpenWB/releases/download/v2.1.2/SHA256SUMS.txt)
 
 **GitHub 版**免费开放全部功能，无试用期、无内购。打开 DMG 后将 `OpenWB` 拖入“应用程序”。此版本仅作本地签名，未使用 Apple 开发者证书，也未经公证，macOS 可能会在首次打开时提示安全限制。请核对下载来源与 SHA-256 校验值，并参阅 [Apple 的安全提示](https://support.apple.com/zh-cn/102445)。
 

@@ -1,7 +1,16 @@
+#if VERIFY_APP_STATE
+import Combine
+#endif
 import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+
+#if VERIFY_APP_STATE
+private final class VerifyChangeCounter: @unchecked Sendable {
+    var count = 0
+}
+#endif
 
 @main
 struct VerifyCore {
@@ -161,22 +170,28 @@ struct VerifyCore {
         precondition(state.activeFrame?.rotationDegrees == 0.0)
         precondition(state.activeFrame?.lanes[0].x == 12 && state.activeFrame?.lanes[0].end == 18)
 
-        // P1-3: Undo mid-rotation invalidates token so trailing gesture events cannot overwrite Undo or clear Redo
+        // P1-3: Undo mid-rotation invalidates token so trailing gesture events (stale or nil) cannot overwrite Undo or clear Redo
         let tok2 = state.beginRotationDrag()
         state.setRotation(15.0, continuous: true, sessionToken: tok2)
         state.undo()
         precondition(state.activeFrame?.rotationDegrees == 0.0 && !state.isAdjustingRotation && state.canRedo)
         state.setRotation(15.0, continuous: true, sessionToken: tok2)
+        state.setRotation(25.0, continuous: true, sessionToken: nil)
+        state.setRotation(25.0, continuous: true, sessionToken: 0)
         state.endRotationDrag(sessionToken: tok2)
-        precondition(state.activeFrame?.rotationDegrees == 0.0 && state.canRedo, "Stale rotation gesture overwrote Undo")
+        precondition(state.activeFrame?.rotationDegrees == 0.0 && state.canRedo, "Stale or nil rotation gesture overwrote Undo")
 
-        // P1-4: Busy state immediately terminates active rotation preview session
+        // P1-4: Busy state immediately terminates active rotation preview session; nil/mismatched tokens rejected even while active
         let tok3 = state.beginRotationDrag()
         state.setRotation(33.4, continuous: true, sessionToken: tok3)
+        state.setRotation(77.0, continuous: true, sessionToken: nil)
+        state.setRotation(77.0, continuous: true, sessionToken: tok3 &+ 99)
+        precondition(state.activeFrame?.rotationDegrees == 33.4, "nil or mismatched token mutated active rotation session")
         state.isBusy = true
         precondition(!state.isAdjustingRotation)
         state.isBusy = false
         state.setRotation(99.0, continuous: true, sessionToken: tok3)
+        state.setRotation(99.0, continuous: true, sessionToken: nil)
         precondition(state.activeFrame?.rotationDegrees == 33.4)
 
         // Quick lossless 90° turns, Undo/Redo, and resetDisplay
@@ -193,6 +208,89 @@ struct VerifyCore {
         state.resetDisplay()
         precondition(state.activeFrame?.isRotated == false && state.activeFrame?.lanes.first?.x == 12 && state.activeFrame?.lanes.first?.end == 18)
 
+        // P3-1: resetDisplay() on an unrotated frame with lanes & marker must not create anchors or bump .openwb version past v2
+        state.frames = try WBFileLoader.load(bytes: rotPng, fileName: "unrotated.png").frames
+        state.activeFrameID = state.frames[0].id
+        state.addLane(x0: 2, x1: 8)
+        state.frames[0].marker = WBFileLoader.makeMarker(from: state.frames[0], targetWidth: 20, targetHeight: 10)
+        state.mutateActive { f in
+            f.midtone = 35
+            f.displayInverted.toggle()
+        }
+        precondition(state.activeFrame?.isRotated == false && state.activeFrame?.laneAnchor == nil && state.activeFrame?.markerAnchor == nil)
+        state.resetDisplay()
+        precondition(state.activeFrame?.isRotated == false && state.activeFrame?.midtone == state.activeFrame?.initialDisplay.midtone)
+        precondition(state.activeFrame?.laneAnchor == nil && state.activeFrame?.markerAnchor == nil, "resetDisplay created anchors on unrotated frame")
+        let unrotatedPacked = try WBProjectCodec.pack(frames: state.frames)
+        let unrotatedJSON = try JSONSerialization.jsonObject(with: unrotatedPacked) as! [String: Any]
+        precondition((unrotatedJSON["version"] as? Int) == 2, "Unrotated resetDisplay project unexpectedly bumped to v4")
+
+        // P2-2: Lane TextField Undo coalescing + TextUndoObserver suppression without resurrecting undone text
+        let laneID = state.frames[0].lanes[0].id
+        state.mutateActive { $0.midtone = 12 }
+        let pastBeforeTyping = state.frames[0].past.count
+        state.beginLaneTextEdit(laneID: laneID, field: .name)
+        let targetName = "p-ERK1/2 (42/44 kDa) lane"
+        var typed = ""
+        for ch in targetName {
+            typed.append(ch)
+            state.updateLaneText(laneID: laneID, field: .name, value: typed)
+        }
+        state.endLaneTextEdit()
+        precondition(state.activeFrame?.lanes[0].name == targetName)
+        precondition(state.frames[0].past.count == pastBeforeTyping + 1, "Lane typing pushed per-keystroke Undo snapshots")
+        state.undo()
+        precondition(state.activeFrame?.lanes[0].name == "" && state.frames[0].past.count == pastBeforeTyping && state.canRedo)
+        state.redo()
+        precondition(state.activeFrame?.lanes[0].name == targetName)
+
+        // Simulate TextUndoObserver reverting NSTextView mid-edit: partial undo keeps 1 snapshot, full undo pops it & preserves Redo
+        state.mutateActive { $0.midtone = 24 }
+        state.mutateActive { $0.midtone = 28 }
+        state.undo()
+        precondition(state.activeFrame?.midtone == 24 && state.canRedo)
+        let pastBeforeTextUndo = state.frames[0].past.count
+        state.beginLaneTextEdit(laneID: laneID, field: .sample)
+        state.updateLaneText(laneID: laneID, field: .sample, value: "WT")
+        state.updateLaneText(laneID: laneID, field: .sample, value: "WT-KO")
+        precondition(state.frames[0].past.count == pastBeforeTextUndo + 1)
+        state.isPerformingTextFieldUndoRedo = true
+        state.updateLaneText(laneID: laneID, field: .sample, value: "WT")
+        precondition(state.frames[0].past.count == pastBeforeTextUndo + 1, "Partial text-field undo pushed redundant snapshot")
+        state.updateLaneText(laneID: laneID, field: .sample, value: "")
+        state.isPerformingTextFieldUndoRedo = false
+        precondition(state.activeFrame?.lanes[0].sample == "" && state.frames[0].past.count == pastBeforeTextUndo && state.canRedo)
+        state.endLaneTextEdit()
+        state.undo()
+        precondition(state.activeFrame?.midtone == 12 && state.activeFrame?.lanes[0].sample == "", "Undone lane text was resurrected by workspace Undo")
+
+        // Text-field Undo followed by text-field Redo before unfocusing remains Undoable once unfocused
+        state.beginLaneTextEdit(laneID: laneID, field: .sample)
+        state.updateLaneText(laneID: laneID, field: .sample, value: "Control")
+        state.isPerformingTextFieldUndoRedo = true
+        state.updateLaneText(laneID: laneID, field: .sample, value: "")
+        state.updateLaneText(laneID: laneID, field: .sample, value: "Control")
+        state.isPerformingTextFieldUndoRedo = false
+        state.endLaneTextEdit()
+        precondition(state.activeFrame?.lanes[0].sample == "Control")
+        state.undo()
+        precondition(state.activeFrame?.lanes[0].sample == "")
+
+        // P2-4: HoverReadoutStore deduplicates updates and never invalidates root AppState
+        let appChanges = VerifyChangeCounter()
+        let hoverChanges = VerifyChangeCounter()
+        let appSub = state.objectWillChange.sink { _ in appChanges.count += 1 }
+        let hoverSub = state.hoverStore.objectWillChange.sink { _ in hoverChanges.count += 1 }
+        state.hoverStore.update(x: 3, y: 4, raw: 1234)
+        state.hoverStore.update(x: 3, y: 4, raw: 1234)
+        state.hoverStore.update(x: 4, y: 4, raw: 1234)
+        state.hoverStore.clear()
+        state.hoverStore.clear()
+        appSub.cancel()
+        hoverSub.cancel()
+        precondition(appChanges.count == 0, "Hover updates invalidated root AppState")
+        precondition(hoverChanges.count == 3, "HoverReadoutStore failed to deduplicate identical updates")
+
         // P0-1: Oversized rotated bounding box (16384x512 @ 30°) is rejected without silent cropping, while 90° lossless works
         let widePage = DecodedRasterPage(width: 16_384, height: 512, pixels: [UInt16](repeating: 30_000, count: 16_384 * 512), bits: 16, label: "")
         let wideFrame = WBFileLoader.makeFrame(
@@ -205,7 +303,43 @@ struct VerifyCore {
         precondition(state.activeFrame?.rotationDegrees == 0.0, "Oversized arbitrary rotation should be rejected")
         state.rotateRight90()
         precondition(state.activeFrame?.rotationDegrees == 90.0 && state.activeFrame?.displayWidth == 512 && state.activeFrame?.displayHeight == 16_384)
-        print("PASS: project binding, unsaved changes, mid-edit save, redo, Marker reset, 360° free rotation and batch export defaults")
+
+        // Codex #6 (P1): Stale async save / open / marker callbacks must not write back into a cleared workspace.
+        state.clearWorkspace(confirmed: true)
+        state.openURLs([project])
+        try await idle()
+        precondition(state.currentProjectURL == project && !state.frames.isEmpty)
+        state.mutateActive { $0.midtone = 15 }
+        state.statusBanner = nil
+        state.saveProject()
+        precondition(state.isBusy, "Expected saveProject() to start async work")
+        state.clearWorkspace(confirmed: true)
+        try await idle()
+        precondition(state.frames.isEmpty, "Cleared workspace was unexpectedly repopulated after stale save")
+        precondition(state.currentProjectURL == nil, "Stale save wrote back currentProjectURL into cleared workspace")
+        precondition(!state.hasDirtyFrames, "Stale save wrote back savedFrameIDs making cleared workspace dirty")
+        precondition(!state.mustSaveAsNewProject)
+        precondition(state.statusBanner == nil, "Stale save posted statusBanner into cleared workspace")
+
+        // Stale openURLs completion after clearWorkspace must also be dropped.
+        state.openURLs([project])
+        precondition(state.isBusy)
+        state.clearWorkspace(confirmed: true)
+        try await idle()
+        precondition(state.frames.isEmpty && state.thumbnails.isEmpty && state.currentProjectURL == nil && !state.hasDirtyFrames,
+                     "Stale openURLs callback wrote frames into cleared workspace")
+
+        // Stale importMarker completion after clearWorkspace must also be dropped.
+        state.openURLs([extra])
+        try await idle()
+        state.statusBanner = nil
+        state.importMarker(from: extra)
+        precondition(state.isBusy)
+        state.clearWorkspace(confirmed: true)
+        try await idle()
+        precondition(state.frames.isEmpty && state.activeTool == .browse && state.statusBanner == nil,
+                     "Stale importMarker callback mutated cleared workspace")
+        print("PASS: project binding, unsaved changes, mid-edit save, stale generation guard, redo, Marker reset, 360° free rotation and batch export defaults")
     }
     #endif
 

@@ -218,18 +218,27 @@ struct CanvasWorkspaceView: View {
                     .lineLimit(1)
             }
 
-            if let hover = state.hoverReadout {
-                Text("(\(hover.x), \(hover.y)) 灰度 \(hover.raw)")
-                    .foregroundStyle(.primary)
-                    .fixedSize()
-            }
+            HoverReadoutFooterView(hoverStore: state.hoverStore)
         }
         .font(.footnote.monospacedDigit())
         .padding(.top, 8)
     }
 }
 
-/// Press-and-hold compare button that releases cleanly on pointer up or window focus loss.
+private struct HoverReadoutFooterView: View {
+    @ObservedObject var hoverStore: HoverReadoutStore
+
+    var body: some View {
+        if let hover = hoverStore.readout {
+            Text("(\(hover.x), \(hover.y)) 灰度 \(hover.raw)")
+                .foregroundStyle(.primary)
+                .fixedSize()
+        }
+    }
+}
+
+/// Press-and-hold compare button that releases cleanly on pointer up or window focus loss,
+/// with an accessibility toggle action for VoiceOver and keyboard users.
 private struct CompareOriginalButton: View {
     @Binding var isComparing: Bool
 
@@ -258,8 +267,14 @@ private struct CompareOriginalButton: View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                 isComparing = false
             }
-            .accessibilityLabel("按住对比原图")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("对比原图")
+            .accessibilityValue(isComparing ? "正在显示原图" : "当前显示调整后图像")
+            .accessibilityHint("激活可切换显示导入时的原始图像或当前调整后图像")
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                isComparing.toggle()
+            }
             .help("按住查看导入时的原始显示效果，松开恢复")
     }
 }
@@ -279,12 +294,20 @@ private struct BlotStageView: View {
         case resizeLaneLeft(laneID: UUID, origX: Double, origEnd: Double)
         case resizeLaneRight(laneID: UUID, origX: Double, origEnd: Double)
         case moveLane(laneID: UUID, origX: Double, origEnd: Double)
+        case cancelled
+    }
+
+    private enum TrackpadRotationState {
+        case idle
+        case active(token: Int, accum: Double)
+        case cancelled
     }
 
     @State private var activeDrag: DragKind? = nil
     @State private var dragRotationToken: Int? = nil
-    @State private var trackpadRotateAccum: Double? = nil
-    @State private var trackpadRotationToken: Int? = nil
+    @GestureState private var isDragGestureActive: Bool = false
+    @State private var trackpadRotation: TrackpadRotationState = .idle
+    @FocusState private var stageFocused: Bool
 
     var body: some View {
         GeometryReader { geo in
@@ -524,6 +547,7 @@ private struct BlotStageView: View {
 
                 // Native scroll-wheel, pinch-to-zoom, and two-finger trackpad rotation event layer
                 StageInputCapture(
+                    isRotateToolActive: state.activeTool == .rotate && !state.isComparingOriginal && !state.isBusy,
                     onScrollZoom: { deltaY, point in
                         let clamped = min(120, max(-120, deltaY))
                         let factor = CGFloat(exp(-clamped * 0.003))
@@ -535,47 +559,65 @@ private struct BlotStageView: View {
                     },
                     onRotateGesture: { deltaCW, phase in
                         guard state.activeTool == .rotate, !state.isComparingOriginal, !state.isBusy else {
-                            if let tok = trackpadRotationToken {
-                                trackpadRotationToken = nil
-                                trackpadRotateAccum = nil
+                            if case .active(let tok, _) = trackpadRotation {
                                 state.endRotationDrag(sessionToken: tok)
+                            }
+                            switch phase {
+                            case .ended, .cancelled:
+                                trackpadRotation = .idle
+                            default:
+                                if case .active = trackpadRotation {
+                                    trackpadRotation = .cancelled
+                                }
                             }
                             return false
                         }
                         switch phase {
                         case .began:
                             let token = state.beginRotationDrag()
-                            trackpadRotationToken = token
-                            trackpadRotateAccum = frame.rotationDegrees + deltaCW
-                            let shift = NSEvent.modifierFlags.contains(.shift)
-                            let target = shift ? (trackpadRotateAccum! / 15.0).rounded() * 15.0 : trackpadRotateAccum!
-                            state.setRotation(target, continuous: true, sessionToken: token)
-                        case .changed:
-                            if let tok = trackpadRotationToken {
-                                guard state.isActiveRotationSession(tok) else {
-                                    trackpadRotationToken = nil
-                                    trackpadRotateAccum = nil
-                                    return false
-                                }
-                            } else {
-                                let token = state.beginRotationDrag()
-                                trackpadRotationToken = token
-                                trackpadRotateAccum = frame.rotationDegrees
+                            guard token != 0 else {
+                                trackpadRotation = .cancelled
+                                return false
                             }
-                            guard let tok = trackpadRotationToken else { return false }
-                            let next = (trackpadRotateAccum ?? frame.rotationDegrees) + deltaCW
-                            trackpadRotateAccum = next
+                            let next = frame.rotationDegrees + deltaCW
+                            trackpadRotation = .active(token: token, accum: next)
                             let shift = NSEvent.modifierFlags.contains(.shift)
                             let target = shift ? (next / 15.0).rounded() * 15.0 : next
-                            state.setRotation(target, continuous: true, sessionToken: tok)
+                            state.setRotation(target, continuous: true, sessionToken: token)
+                        case .changed:
+                            switch trackpadRotation {
+                            case .cancelled:
+                                // Session was invalidated mid-gesture (Undo/Busy/mode switch); ignore until gesture ends.
+                                return false
+                            case .active(let tok, let curAccum):
+                                guard state.isActiveRotationSession(tok) else {
+                                    trackpadRotation = .cancelled
+                                    return false
+                                }
+                                let next = curAccum + deltaCW
+                                trackpadRotation = .active(token: tok, accum: next)
+                                let shift = NSEvent.modifierFlags.contains(.shift)
+                                let target = shift ? (next / 15.0).rounded() * 15.0 : next
+                                state.setRotation(target, continuous: true, sessionToken: tok)
+                            case .idle:
+                                let token = state.beginRotationDrag()
+                                guard token != 0 else {
+                                    trackpadRotation = .cancelled
+                                    return false
+                                }
+                                let next = frame.rotationDegrees + deltaCW
+                                trackpadRotation = .active(token: token, accum: next)
+                                let shift = NSEvent.modifierFlags.contains(.shift)
+                                let target = shift ? (next / 15.0).rounded() * 15.0 : next
+                                state.setRotation(target, continuous: true, sessionToken: token)
+                            }
                         case .ended, .cancelled:
-                            guard let tok = trackpadRotationToken else { return false }
-                            trackpadRotationToken = nil
-                            let accum = trackpadRotateAccum
-                            trackpadRotateAccum = nil
-                            guard state.isActiveRotationSession(tok) else { return false }
-                            if let cur = accum, abs(deltaCW) > 1e-6 {
-                                let next = cur + deltaCW
+                            let previous = trackpadRotation
+                            trackpadRotation = .idle
+                            guard case .active(let tok, let accum) = previous,
+                                  state.isActiveRotationSession(tok) else { return false }
+                            if abs(deltaCW) > 1e-6 {
+                                let next = accum + deltaCW
                                 let shift = NSEvent.modifierFlags.contains(.shift)
                                 let target = shift ? (next / 15.0).rounded() * 15.0 : next
                                 state.setRotation(target, continuous: true, sessionToken: tok)
@@ -595,25 +637,36 @@ private struct BlotStageView: View {
             .onChange(of: state.isBusy) { _, busy in
                 if busy { cancelActiveInteraction() }
             }
-            .onChange(of: state.activeTool) { _, tool in
-                if tool != .rotate { cancelRotationInteractionIfNeeded() }
+            .onChange(of: state.activeTool, initial: true) { _, tool in
+                if tool != .rotate { cancelRotationInteractionIfNeeded(resetTrackpadToIdle: false) }
+                if tool == .rotate || tool == .marker {
+                    stageFocused = true
+                }
             }
             .onChange(of: state.isComparingOriginal) { _, comparing in
-                if comparing { cancelRotationInteractionIfNeeded() }
+                if comparing { cancelRotationInteractionIfNeeded(resetTrackpadToIdle: false) }
             }
             .onChange(of: state.isAdjustingRotation) { _, adjusting in
                 if !adjusting {
-                    if case .freeRotate = activeDrag { activeDrag = nil }
-                    dragRotationToken = nil
-                    trackpadRotateAccum = nil
-                    trackpadRotationToken = nil
+                    // Mark in-flight gestures cancelled instead of resetting to nil/idle so trailing events cannot mint a new session.
+                    if case .freeRotate = activeDrag {
+                        activeDrag = isDragGestureActive ? .cancelled : nil
+                    }
+                    if case .active = trackpadRotation {
+                        trackpadRotation = .cancelled
+                    }
+                }
+            }
+            .onChange(of: isDragGestureActive) { _, active in
+                if !active {
+                    finishDrag()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-                cancelRotationInteractionIfNeeded()
+                cancelRotationInteractionIfNeeded(resetTrackpadToIdle: true)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                cancelRotationInteractionIfNeeded()
+                cancelRotationInteractionIfNeeded(resetTrackpadToIdle: true)
             }
             .onContinuousHover { phase in
                 switch phase {
@@ -622,9 +675,9 @@ private struct BlotStageView: View {
                     let iy = Int(floor((pt.y - originY) / scale))
                     if comparing {
                         if ix >= 0, ix < frame.width, iy >= 0, iy < frame.height {
-                            state.hoverReadout = (ix, iy, frame.rawPixels[iy * frame.width + ix])
+                            state.hoverStore.update(x: ix, y: iy, raw: frame.rawPixels[iy * frame.width + ix])
                         } else {
-                            state.hoverReadout = nil
+                            state.hoverStore.clear()
                         }
                     } else if let src = WBDisplayEngine.sourceCoordinate(
                         displayX: ix,
@@ -633,23 +686,37 @@ private struct BlotStageView: View {
                         height: frame.height,
                         rotationDegrees: frame.rotationDegrees
                     ) {
-                        state.hoverReadout = (ix, iy, frame.rawPixels[src.y * frame.width + src.x])
+                        state.hoverStore.update(x: ix, y: iy, raw: frame.rawPixels[src.y * frame.width + src.x])
                     } else {
-                        state.hoverReadout = nil
+                        state.hoverStore.clear()
                     }
                 case .ended:
-                    state.hoverReadout = nil
+                    state.hoverStore.clear()
                 }
             }
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    stageFocused = true
+                }
+            )
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .local)
+                    .updating($isDragGestureActive) { _, active, _ in
+                        active = true
+                    }
                     .onChanged { value in
                         guard !state.isComparingOriginal else { return }
                         if activeDrag == nil {
+                            stageFocused = true
                             startDrag(at: value.startLocation, imageRect: imageRect, scale: scale)
                             if let drag = activeDrag {
                                 if case .freeRotate = drag {
-                                    dragRotationToken = state.beginRotationDrag()
+                                    let tok = state.beginRotationDrag()
+                                    if tok != 0 {
+                                        dragRotationToken = tok
+                                    } else {
+                                        activeDrag = .cancelled
+                                    }
                                 } else {
                                     state.beginContinuousEdit()
                                 }
@@ -662,6 +729,7 @@ private struct BlotStageView: View {
                     }
             )
             .focusable()
+            .focused($stageFocused)
             .focusEffectDisabled()
             .onKeyPress(phases: .down) { press in
                 if state.activeTool == .rotate {
@@ -688,11 +756,20 @@ private struct BlotStageView: View {
     }
 
     private func cancelActiveInteraction() {
-        let rotToken = dragRotationToken ?? trackpadRotationToken
-        activeDrag = nil
-        dragRotationToken = nil
-        trackpadRotateAccum = nil
-        trackpadRotationToken = nil
+        let trackpadToken: Int? = {
+            if case .active(let tok, _) = trackpadRotation { return tok }
+            return nil
+        }()
+        let rotToken = dragRotationToken ?? trackpadToken
+        if activeDrag != nil {
+            activeDrag = isDragGestureActive ? .cancelled : nil
+        }
+        if !isDragGestureActive {
+            dragRotationToken = nil
+        }
+        if case .active = trackpadRotation {
+            trackpadRotation = .cancelled
+        }
         if let rotToken {
             state.endRotationDrag(sessionToken: rotToken)
         } else {
@@ -700,12 +777,23 @@ private struct BlotStageView: View {
         }
     }
 
-    private func cancelRotationInteractionIfNeeded() {
-        let rotToken = dragRotationToken ?? trackpadRotationToken
-        if case .freeRotate = activeDrag { activeDrag = nil }
-        dragRotationToken = nil
-        trackpadRotateAccum = nil
-        trackpadRotationToken = nil
+    private func cancelRotationInteractionIfNeeded(resetTrackpadToIdle: Bool) {
+        let trackpadToken: Int? = {
+            if case .active(let tok, _) = trackpadRotation { return tok }
+            return nil
+        }()
+        let rotToken = dragRotationToken ?? trackpadToken
+        if case .freeRotate = activeDrag {
+            activeDrag = isDragGestureActive ? .cancelled : nil
+        }
+        if !isDragGestureActive {
+            dragRotationToken = nil
+        }
+        if resetTrackpadToIdle {
+            trackpadRotation = .idle
+        } else if case .active = trackpadRotation {
+            trackpadRotation = .cancelled
+        }
         if let rotToken {
             state.endRotationDrag(sessionToken: rotToken)
         }
@@ -775,8 +863,7 @@ private struct BlotStageView: View {
             )
         case .freeRotate(let center, let lastPointerAngle, let accumulatedDegrees):
             guard let tok = dragRotationToken, state.isActiveRotationSession(tok) else {
-                activeDrag = nil
-                dragRotationToken = nil
+                activeDrag = isDragGestureActive ? .cancelled : nil
                 return
             }
             let dx = Double(value.location.x - center.x)
@@ -832,17 +919,28 @@ private struct BlotStageView: View {
                     f.laneAnchor = nil
                 }
             }
+        case .cancelled:
+            return
         }
     }
 
     private func finishDrag() {
-        guard let drag = activeDrag else { return }
+        guard let drag = activeDrag else {
+            dragRotationToken = nil
+            return
+        }
         activeDrag = nil
         switch drag {
         case .freeRotate:
             let tok = dragRotationToken
             dragRotationToken = nil
             state.endRotationDrag(sessionToken: tok)
+        case .cancelled:
+            let tok = dragRotationToken
+            dragRotationToken = nil
+            if let tok {
+                state.endRotationDrag(sessionToken: tok)
+            }
         case .pan, .marker:
             state.endContinuousEdit()
         case .newLane(let startX, let curX):
@@ -857,12 +955,14 @@ private struct BlotStageView: View {
 
 /// Captures macOS scroll-wheel zoom, trackpad pinch, and two-finger trackpad rotation cleanly via a window-scoped monitor.
 private struct StageInputCapture: NSViewRepresentable {
+    let isRotateToolActive: Bool
     let onScrollZoom: (Double, CGPoint) -> Void
     let onMagnify: (CGFloat, CGPoint) -> Void
     let onRotateGesture: (Double, NSEvent.Phase) -> Bool
 
     func makeNSView(context: Context) -> CaptureNSView {
         let v = CaptureNSView()
+        v.setRotateModeActive(isRotateToolActive)
         v.onScrollZoom = onScrollZoom
         v.onMagnify = onMagnify
         v.onRotateGesture = onRotateGesture
@@ -870,6 +970,7 @@ private struct StageInputCapture: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: CaptureNSView, context: Context) {
+        nsView.setRotateModeActive(isRotateToolActive)
         nsView.onScrollZoom = onScrollZoom
         nsView.onMagnify = onMagnify
         nsView.onRotateGesture = onRotateGesture
@@ -885,6 +986,13 @@ private struct StageInputCapture: NSViewRepresentable {
         var onRotateGesture: ((Double, NSEvent.Phase) -> Bool)?
         private var isTrackpadRotating = false
         private nonisolated(unsafe) var monitor: Any?
+        private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+        func setRotateModeActive(_ active: Bool) {
+            if !active {
+                isTrackpadRotating = false
+            }
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             nil // Let SwiftUI DragGesture and hover handle pointer events seamlessly
@@ -893,13 +1001,26 @@ private struct StageInputCapture: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             removeMonitor()
-            guard window != nil else { return }
+            guard let win = window else { return }
+            let nc = NotificationCenter.default
+            let winToken = nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isTrackpadRotating = false
+                }
+            }
+            let appToken = nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isTrackpadRotating = false
+                }
+            }
+            observers = [winToken, appToken]
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .rotate]) { [weak self] event in
                 guard let self, let win = self.window, event.window === win else { return event }
                 let local = self.convert(event.locationInWindow, from: nil)
                 let inside = self.bounds.contains(local)
                 if event.type == .rotate {
-                    guard inside || self.isTrackpadRotating else { return event }
+                    let isEnding = event.phase == .ended || event.phase == .cancelled
+                    guard inside || self.isTrackpadRotating || isEnding else { return event }
                     // AppKit NSEvent.rotation is positive counterclockwise; negate for clockwise degrees.
                     let handled = self.onRotateGesture?(-Double(event.rotation), event.phase) == true
                     if !handled || event.phase == .ended || event.phase == .cancelled {
@@ -934,15 +1055,27 @@ private struct StageInputCapture: NSViewRepresentable {
         }
 
         func removeMonitor() {
+            isTrackpadRotating = false
             if let monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
+            }
+            if !observers.isEmpty {
+                let nc = NotificationCenter.default
+                for obs in observers {
+                    nc.removeObserver(obs)
+                }
+                observers.removeAll()
             }
         }
 
         deinit {
             if let monitor {
                 NSEvent.removeMonitor(monitor)
+            }
+            let nc = NotificationCenter.default
+            for obs in observers {
+                nc.removeObserver(obs)
             }
         }
     }

@@ -689,7 +689,7 @@ enum ExposureCodec {
         if rotDeg != 0.0 {
             let canon = rotDeg == -180.0 ? 180.0 : rotDeg
             channelDict["rotation"] = [
-                "degrees": NSDecimalNumber(string: String(format: "%.1f", canon)),
+                "degrees": NSDecimalNumber(string: String(format: "%.1f", canon), locale: Locale(identifier: "en_US_POSIX")),
                 "resampling": WBDisplayEngine.exactQuarterTurns(for: rotDeg) != nil ? "lossless" : "bilinear16",
             ] as [String: Any]
         }
