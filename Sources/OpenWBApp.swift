@@ -40,35 +40,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let state = sharedState else { return .terminateNow }
         if state.isBusy {
-            presentBusyTerminationAlert(for: state, actionLabel: "退出 OpenWB")
+            presentBusyTerminationAlert(for: state, isQuitting: true)
             return .terminateCancel
         }
         guard state.hasDirtyFrames else { return .terminateNow }
-        guard state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "退出 OpenWB") else {
+        guard state.confirmDiscardIfNeeded(for: state.frames, action: .quitApp) else {
             return .terminateCancel
         }
         if state.isBusy {
-            presentBusyTerminationAlert(for: state, actionLabel: "退出 OpenWB")
+            presentBusyTerminationAlert(for: state, isQuitting: true)
             return .terminateCancel
         }
         return .terminateNow
     }
 
-    func presentBusyTerminationAlert(for state: AppState, actionLabel: String) {
+    func presentBusyTerminationAlert(for state: AppState, isQuitting: Bool) {
         NSSound.beep()
         let task = state.busyLabel
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "…"))
-        let detail = task.isEmpty
-            ? "请等待当前保存、导入或导出操作完成后再\(actionLabel)。"
-            : "「\(task)」正在进行中，请等待完成后再\(actionLabel)。"
+        let detail: String
+        if task.isEmpty {
+            detail = isQuitting
+                ? L10n.tr("请等待当前保存、导入或导出操作完成后再退出 OpenWB。")
+                : L10n.tr("请等待当前保存、导入或导出操作完成后再关闭窗口。")
+        } else {
+            detail = isQuitting
+                ? L10n.fmt("「%@」正在进行中，请等待完成后再退出 OpenWB。", task)
+                : L10n.fmt("「%@」正在进行中，请等待完成后再关闭窗口。", task)
+        }
         state.showBanner(detail)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "正在处理文件，暂时无法\(actionLabel)"
+        alert.messageText = isQuitting
+            ? L10n.tr("正在处理文件，暂时无法退出 OpenWB")
+            : L10n.tr("正在处理文件，暂时无法关闭窗口")
         alert.informativeText = detail
-        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: L10n.tr("好"))
         _ = alert.runModal()
+    }
+
+    func endMainWindowTextEditing() {
+        guard let win = mainWindow,
+              let textView = win.firstResponder as? NSTextView,
+              textView.isEditable else { return }
+        win.makeFirstResponder(nil)
     }
 
     func attachMainWindow(_ window: NSWindow) {
@@ -142,14 +158,14 @@ private final class MainWindowDelegateProxy: NSObject, NSWindowDelegate {
         guard allowOriginal else { return false }
         guard let state = appDelegate?.sharedState else { return true }
         if state.isBusy {
-            appDelegate?.presentBusyTerminationAlert(for: state, actionLabel: "关闭窗口")
+            appDelegate?.presentBusyTerminationAlert(for: state, isQuitting: false)
             return false
         }
         guard state.hasDirtyFrames else { return true }
-        let discard = state.confirmDiscardIfNeeded(for: state.frames, actionLabel: "关闭窗口")
+        let discard = state.confirmDiscardIfNeeded(for: state.frames, action: .closeWindow)
         if discard {
             if state.isBusy {
-                appDelegate?.presentBusyTerminationAlert(for: state, actionLabel: "关闭窗口")
+                appDelegate?.presentBusyTerminationAlert(for: state, isQuitting: false)
                 return false
             }
             // User explicitly chose to discard unsaved edits; clear workspace so app termination does not double-prompt.
@@ -211,6 +227,7 @@ final class TextUndoObserver: ObservableObject {
     @Published private(set) var isEditingText = false
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
+    @Published private(set) var keyWindowID: ObjectIdentifier? = nil
     private(set) var isUndoingOrRedoing = false
     var onUndoRedoStateChange: (@MainActor (Bool) -> Void)?
 
@@ -306,6 +323,7 @@ final class TextUndoObserver: ObservableObject {
         let nextEditing: Bool
         let nextCanUndo: Bool
         let nextCanRedo: Bool
+        let nextKeyWindowID = NSApp.keyWindow.map(ObjectIdentifier.init)
         if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
             nextEditing = true
             nextCanUndo = textView.undoManager?.canUndo ?? false
@@ -318,6 +336,7 @@ final class TextUndoObserver: ObservableObject {
         if isEditingText != nextEditing { isEditingText = nextEditing }
         if canUndo != nextCanUndo { canUndo = nextCanUndo }
         if canRedo != nextCanRedo { canRedo = nextCanRedo }
+        if keyWindowID != nextKeyWindowID { keyWindowID = nextKeyWindowID }
     }
 
     func undoText() {
@@ -362,6 +381,8 @@ struct OpenWBApp: App {
                 ContentView(state: state)
                 #endif
             }
+            .environment(\.locale, state.effectiveLocale)
+            .id(state.appLanguage)
             .background {
                 MainWindowAccessor { window in
                     appDelegate.attachMainWindow(window)
@@ -370,11 +391,17 @@ struct OpenWBApp: App {
             }
             .onAppear {
                 let appState = state
-                appDelegate.sharedState = appState
-                textUndo.onUndoRedoStateChange = { [weak appState] active in
+                let delegate = appDelegate
+                let observer = textUndo
+                delegate.sharedState = appState
+                appState.endMainWindowTextEditing = {
+                    delegate.endMainWindowTextEditing()
+                    observer.refresh()
+                }
+                observer.onUndoRedoStateChange = { [weak appState] active in
                     appState?.isPerformingTextFieldUndoRedo = active
                 }
-                appDelegate.flushPendingURLs()
+                delegate.flushPendingURLs()
             }
         }
         .windowStyle(.titleBar)
@@ -382,14 +409,15 @@ struct OpenWBApp: App {
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1280, height: 820)
         .commands {
+            let _ = state.appLanguage
             CommandGroup(replacing: .newItem) {
-                Button("打开曝光图…") {
+                Button(L10n.tr("打开曝光图…")) {
                     state.presentOpenImagePanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(state.isBusy || !state.canWork)
 
-                Button("打开项目…") {
+                Button(L10n.tr("打开项目…")) {
                     state.presentOpenProjectPanel()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
@@ -397,18 +425,18 @@ struct OpenWBApp: App {
 
                 Divider()
 
-                Button("保存项目") {
+                Button(L10n.tr("保存项目")) {
                     state.saveProject()
                 }
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(state.isBusy || state.frames.isEmpty || !state.canWork)
 
-                Button("另存为项目…") {
+                Button(L10n.tr("另存为项目…")) {
                     state.saveProject(forceSaveAs: true)
                 }
                 .disabled(state.isBusy || state.frames.isEmpty || !state.canWork)
 
-                Button("保存显示副本…") {
+                Button(L10n.tr("保存显示副本…")) {
                     state.saveCopy()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
@@ -416,13 +444,13 @@ struct OpenWBApp: App {
 
                 Divider()
 
-                Button("导出 Merge 合并图…") {
+                Button(L10n.tr("导出 Merge 合并图…")) {
                     state.presentExportSheet(isMerge: true)
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(state.isBusy || state.activeFrame == nil || !state.canWork)
 
-                Button("导出图像 / 格式转换…") {
+                Button(L10n.tr("导出图像 / 格式转换…")) {
                     state.presentExportSheet(isMerge: false)
                 }
                 .keyboardShortcut("e", modifiers: [.command, .option])
@@ -430,26 +458,39 @@ struct OpenWBApp: App {
             }
 
             CommandGroup(replacing: .undoRedo) {
-                if textUndo.isEditingText {
-                    Button("撤销键入") {
+                let _ = textUndo.keyWindowID
+                let inMainWindow = appDelegate.mainWindow != nil && NSApp.keyWindow === appDelegate.mainWindow
+                let routeUndoToText = textUndo.isEditingText && (!inMainWindow || textUndo.canUndo)
+                let routeRedoToText = textUndo.isEditingText && (!inMainWindow || textUndo.canRedo)
+
+                if routeUndoToText {
+                    Button(L10n.tr("撤销键入")) {
+                        guard !inMainWindow || !state.isBusy else { return }
                         textUndo.undoText()
                     }
                     .keyboardShortcut("z", modifiers: .command)
-                    .disabled(!textUndo.canUndo)
-
-                    Button("重做键入") {
-                        textUndo.redoText()
-                    }
-                    .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(!textUndo.canRedo)
+                    .disabled(!textUndo.canUndo || (inMainWindow && state.isBusy))
                 } else {
-                    Button("撤销") {
+                    Button(L10n.tr("撤销")) {
+                        appDelegate.endMainWindowTextEditing()
+                        textUndo.refresh()
                         state.undo()
                     }
                     .keyboardShortcut("z", modifiers: .command)
                     .disabled(!state.canUndo || state.isBusy || !state.canWork)
+                }
 
-                    Button("重做") {
+                if routeRedoToText {
+                    Button(L10n.tr("重做键入")) {
+                        guard !inMainWindow || !state.isBusy else { return }
+                        textUndo.redoText()
+                    }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!textUndo.canRedo || (inMainWindow && state.isBusy))
+                } else {
+                    Button(L10n.tr("重做")) {
+                        appDelegate.endMainWindowTextEditing()
+                        textUndo.refresh()
                         state.redo()
                     }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
@@ -457,18 +498,18 @@ struct OpenWBApp: App {
                 }
             }
 
-            CommandMenu("图像") {
-                Button("自动色阶") {
+            CommandMenu(L10n.tr("图像")) {
+                Button(L10n.tr("自动色阶")) {
                     state.applyAutoLevels()
                 }
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("重置显示") {
+                Button(L10n.tr("重置显示")) {
                     state.resetDisplay()
                 }
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("反相显示") {
+                Button(L10n.tr("反相显示")) {
                     state.toggleInvert()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
@@ -476,86 +517,86 @@ struct OpenWBApp: App {
 
                 Divider()
 
-                Button("自由旋转模式") {
+                Button(L10n.tr("自由旋转模式")) {
                     state.activeTool = .rotate
                 }
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("向左旋转 90°") {
+                Button(L10n.tr("向左旋转 90°")) {
                     state.rotateLeft90()
                 }
                 .keyboardShortcut("l", modifiers: .command)
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("向右旋转 90°") {
+                Button(L10n.tr("向右旋转 90°")) {
                     state.rotateRight90()
                 }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("旋转 180°") {
+                Button(L10n.tr("旋转 180°")) {
                     state.rotate180()
                 }
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("重置旋转") {
+                Button(L10n.tr("重置旋转")) {
                     state.resetRotation()
                 }
                 .disabled(state.activeFrame?.isRotated != true || state.isBusy || !state.canWork)
 
                 Divider()
 
-                Button("导入 Marker…") {
+                Button(L10n.tr("导入 Marker…")) {
                     state.presentImportMarkerPanel()
                 }
                 .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("居中重置 Marker") {
+                Button(L10n.tr("居中重置 Marker")) {
                     state.centerMarker()
                 }
                 .disabled(state.activeFrame?.marker == nil || state.isBusy || !state.canWork)
 
                 Divider()
 
-                Button("放大") {
+                Button(L10n.tr("放大")) {
                     state.zoomIn()
                 }
                 .keyboardShortcut("=", modifiers: .command)
-                .disabled(state.activeFrame == nil || !state.canWork)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("缩小") {
+                Button(L10n.tr("缩小")) {
                     state.zoomOut()
                 }
                 .keyboardShortcut("-", modifiers: .command)
-                .disabled(state.activeFrame == nil || !state.canWork)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("适应窗口") {
+                Button(L10n.tr("适应窗口")) {
                     state.resetViewportToFit()
                 }
                 .keyboardShortcut("0", modifiers: .command)
-                .disabled(state.activeFrame == nil || !state.canWork)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("原始大小 (100%)") {
+                Button(L10n.tr("原始大小 (100%)")) {
                     state.setZoom100()
                 }
                 .keyboardShortcut("1", modifiers: .command)
-                .disabled(state.activeFrame == nil || !state.canWork)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
             }
 
-            CommandMenu("条带") {
-                Button("浏览平移模式") { state.activeTool = .browse }
+            CommandMenu(L10n.tr("条带")) {
+                Button(L10n.tr("浏览平移模式")) { state.activeTool = .browse }
                     .keyboardShortcut("1", modifiers: .option)
-                    .disabled(state.activeFrame == nil || !state.canWork)
+                    .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("自由旋转模式") { state.activeTool = .rotate }
+                Button(L10n.tr("自由旋转模式")) { state.activeTool = .rotate }
                     .keyboardShortcut("2", modifiers: .option)
-                    .disabled(state.activeFrame == nil || !state.canWork)
+                    .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("画泳道框模式") { state.activeTool = .lane }
+                Button(L10n.tr("画泳道框模式")) { state.activeTool = .lane }
                     .keyboardShortcut("3", modifiers: .option)
-                    .disabled(state.activeFrame == nil || !state.canWork)
+                    .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
-                Button("Marker 对齐模式") {
+                Button(L10n.tr("Marker 对齐模式")) {
                     if state.activeFrame?.marker == nil {
                         state.presentImportMarkerPanel()
                     } else {
@@ -563,27 +604,27 @@ struct OpenWBApp: App {
                     }
                 }
                 .keyboardShortcut("4", modifiers: .option)
-                .disabled(state.activeFrame == nil || !state.canWork || state.isBusy)
+                .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
                 Divider()
 
-                Toggle("显示泳道框", isOn: $state.showLaneBoxes)
-                    .disabled(state.activeFrame == nil || !state.canWork)
-                Toggle("显示泳道编号", isOn: $state.showLaneLabels)
-                    .disabled(state.activeFrame == nil || !state.canWork)
+                Toggle(L10n.tr("显示泳道框"), isOn: $state.showLaneBoxes)
+                    .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
+                Toggle(L10n.tr("显示泳道编号"), isOn: $state.showLaneLabels)
+                    .disabled(state.activeFrame == nil || state.isBusy || !state.canWork)
 
                 Divider()
 
-                Button("删除选中泳道") {
+                Button(L10n.tr("删除选中泳道")) {
                     if let id = state.selectedLaneID { state.deleteLane(id: id) }
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(state.selectedLaneID == nil || !state.canWork)
+                .disabled(state.selectedLaneID == nil || state.isBusy || !state.canWork)
 
-                Button("清空当前图像泳道") {
+                Button(L10n.tr("清空当前图像泳道")) {
                     state.clearLanes()
                 }
-                .disabled((state.activeFrame?.lanes.isEmpty ?? true) || !state.canWork)
+                .disabled((state.activeFrame?.lanes.isEmpty ?? true) || state.isBusy || !state.canWork)
             }
         }
 
@@ -595,6 +636,8 @@ struct OpenWBApp: App {
                 OpenWBSettingsView(state: state)
                 #endif
             }
+            .environment(\.locale, state.effectiveLocale)
+            .id(state.appLanguage)
             .background {
                 MainWindowOpenerCapture(appDelegate: appDelegate)
             }

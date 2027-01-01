@@ -9,7 +9,7 @@ struct InstrumentXML {
               !xml.contains("\0"),
               let parsed = try? XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever, .nodePreserveWhitespace]),
               parsed.rootElement() != nil, parsed.dtd == nil else {
-            throw WBError.invalidData("仪器文件中的 XML 无效或包含外部引用。")
+            throw WBError.invalidData(L10n.tr("仪器文件中的 XML 无效或包含外部引用。"))
         }
         document = parsed
     }
@@ -63,9 +63,9 @@ enum ExposureCodec {
     }
 
     static func read(bytes: Data, fileName: String) throws -> [DecodedRasterPage] {
-        guard !bytes.isEmpty else { throw WBError.invalidData("文件为空或无法读取。") }
+        guard !bytes.isEmpty else { throw WBError.invalidData(L10n.tr("文件为空或无法读取。")) }
         guard bytes.count <= maxFileBytes else {
-            throw WBError.limitExceeded("文件超过 384 MiB，请分批导入。")
+            throw WBError.limitExceeded(L10n.tr("文件超过 384 MiB，请分批导入。"))
         }
         let ext = (fileName as NSString).pathExtension.lowercased()
         var metadata = ParseMetadata()
@@ -80,7 +80,7 @@ enum ExposureCodec {
             let stripped = try splitTrailer(bytes, metadata: &metadata)
             planes = try readCLX(stripped)
         default:
-            throw WBError.unsupported("不支持此仪器文件格式。")
+            throw WBError.unsupported(L10n.tr("不支持此仪器文件格式。"))
         }
 
         try validatePlanes(planes)
@@ -92,30 +92,30 @@ enum ExposureCodec {
                   pages[0].bits == expected.bits,
                   ZlibCodec.sha256Hex(pages[0].pixels).caseInsensitiveCompare(expected.sha256) == .orderedSame
             else {
-                throw WBError.invalidData("SCN 派生记录与图像像素校验不一致。")
+                throw WBError.invalidData(L10n.tr("SCN 派生记录与图像像素校验不一致。"))
             }
         }
         return pages
     }
 
     private static func validatePlanes(_ planes: [RawPlane]) throws {
-        guard !planes.isEmpty else { throw WBError.invalidData("文件中没有可读取的灰度图像。") }
-        guard planes.count <= maxPlanes else { throw WBError.limitExceeded("图像通道数超过 128，请分批导入。") }
+        guard !planes.isEmpty else { throw WBError.invalidData(L10n.tr("文件中没有可读取的灰度图像。")) }
+        guard planes.count <= maxPlanes else { throw WBError.limitExceeded(L10n.tr("图像通道数超过 128，请分批导入。")) }
         var totalPixels = 0
         for p in planes {
             guard p.width > 0, p.height > 0, p.width <= 65_536, p.height <= 65_536,
                   p.bits == 8 || p.bits == 16
             else {
-                throw WBError.invalidData("图像尺寸、位深无效，或不是 8/16 位灰度图。")
+                throw WBError.invalidData(L10n.tr("图像尺寸、位深无效，或不是 8/16 位灰度图。"))
             }
             let (pxCount, pxOver) = p.width.multipliedReportingOverflow(by: p.height)
             let (expectedBytes, byteOver) = pxCount.multipliedReportingOverflow(by: p.bits / 8)
             guard !pxOver, !byteOver, p.raw.count == expectedBytes else {
-                throw WBError.invalidData("图像尺寸、位深与数据长度不符。")
+                throw WBError.invalidData(L10n.tr("图像尺寸、位深与数据长度不符。"))
             }
             let (nextTotal, totOver) = totalPixels.addingReportingOverflow(pxCount)
             guard !totOver, nextTotal <= maxTotalPixels else {
-                throw WBError.limitExceeded("图像总像素数过大，请分批导入。")
+                throw WBError.limitExceeded(L10n.tr("图像总像素数过大，请分批导入。"))
             }
             totalPixels = nextTotal
         }
@@ -143,7 +143,7 @@ enum ExposureCodec {
                     }
                 }
             }
-            let label = plane.label.isEmpty ? (planes.count > 1 ? "通道 \(idx + 1)" : "") : plane.label
+            let label = plane.label.isEmpty ? (planes.count > 1 ? L10n.fmt("通道 %lld", idx + 1) : "") : plane.label
             return DecodedRasterPage(
                 width: w,
                 height: h,
@@ -168,7 +168,7 @@ enum ExposureCodec {
         let totalLen = bytes.count
 
         func malformed() -> Error {
-            WBError.invalidData("SCN 的分段信息不完整，文件可能已损坏。")
+            WBError.invalidData(L10n.tr("SCN 的分段信息不完整，文件可能已损坏。"))
         }
 
         func readLine() throws -> String {
@@ -318,7 +318,7 @@ enum ExposureCodec {
                     if let cte = fields["content-transfer-encoding"],
                        !(cte.caseInsensitiveCompare("binary") == .orderedSame ||
                          cte.caseInsensitiveCompare("8bit") == .orderedSame) {
-                        throw WBError.unsupported("暂不支持这种 SCN 图像编码。")
+                        throw WBError.unsupported(L10n.tr("暂不支持这种 SCN 图像编码。"))
                     }
                     images.append(raw)
                 } else {
@@ -356,7 +356,7 @@ enum ExposureCodec {
                               let sha = channels[0]["outputGraySHA256"] as? String,
                               sha.count == 64
                         else {
-                            throw WBError.invalidData("SCN 派生记录不完整或已损坏。")
+                            throw WBError.invalidData(L10n.tr("SCN 派生记录不完整或已损坏。"))
                         }
                         metadata.provenanceCheck = ProvenanceCheck(width: w, height: h, bits: bits, sha256: sha)
                         if channels[0]["display"] is [String: Any] {
@@ -381,16 +381,16 @@ enum ExposureCodec {
             }
 
             guard images.count == infos.count else {
-                throw WBError.invalidData("SCN 的图像与尺寸信息无法逐一对应。")
+                throw WBError.invalidData(L10n.tr("SCN 的图像与尺寸信息无法逐一对应。"))
             }
             for i in 0..<images.count {
                 let raw = images[i]
                 let info = infos[i]
                 guard info.width > 0, info.height > 0, info.width <= 65_536, info.height <= 65_536 else {
-                    throw WBError.invalidData("SCN 像素尺寸超出有效范围。")
+                    throw WBError.invalidData(L10n.tr("SCN 像素尺寸超出有效范围。"))
                 }
                 let (pxCount, over) = info.width.multipliedReportingOverflow(by: info.height)
-                guard !over else { throw WBError.limitExceeded("SCN 像素尺寸溢出。") }
+                guard !over else { throw WBError.limitExceeded(L10n.tr("SCN 像素尺寸溢出。")) }
                 let bits = (raw.count == pxCount) ? 8 : 16
                 planes.append(RawPlane(
                     width: info.width,
@@ -414,11 +414,11 @@ enum ExposureCodec {
             metadata.derived = true
         }
         guard let topMime = topHeaders["content-type"], topMime.lowercased().hasPrefix("multipart/") else {
-            throw WBError.unsupported("无法识别此 SCN 文件。请使用 Bio-Rad Image Lab 格式。")
+            throw WBError.unsupported(L10n.tr("无法识别此 SCN 文件。请使用 Bio-Rad Image Lab 格式。"))
         }
         try parseMultipart(contentType: topMime, parentMarker: "", depth: 0)
         if expectedChannels > 0 && planes.count != expectedChannels {
-            throw WBError.invalidData("SCN 图像通道不完整（期望 \(expectedChannels)，实际 \(planes.count)）。")
+            throw WBError.invalidData(L10n.fmt("SCN 图像通道不完整（期望 %lld，实际 %lld）。", expectedChannels, planes.count))
         }
         return planes
     }
@@ -429,11 +429,11 @@ enum ExposureCodec {
         }
         guard let w = attribute("width", of: size).flatMap(Int.init),
               let h = attribute("height", of: size).flatMap(Int.init), w > 0, h > 0 else {
-            throw WBError.invalidData("SCN 缺少有效的像素尺寸。")
+            throw WBError.invalidData(L10n.tr("SCN 缺少有效的像素尺寸。"))
         }
         if let endian = try xml.elements("endian").first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
            !endian.isEmpty, endian.lowercased() != "little" {
-            throw WBError.unsupported("仅支持小端字节序的 SCN 图像。")
+            throw WBError.unsupported(L10n.tr("仅支持小端字节序的 SCN 图像。"))
         }
         let rawLabel = attribute("value", of: try xml.elements("application").first) ?? ""
         let label = String(rawLabel.prefix(72)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -445,12 +445,12 @@ enum ExposureCodec {
     // MARK: - Bio-Rad Quantity One 1SC Parser
 
     private static func readLegacy1SC(_ bytes: Data, metadata: inout ParseMetadata) throws -> [RawPlane] {
-        func bad() -> Error { WBError.invalidData("1SC 的图像索引或扫描信息不完整。") }
+        func bad() -> Error { WBError.invalidData(L10n.tr("1SC 的图像索引或扫描信息不完整。")) }
         guard bytes.count >= 380,
               bytes[0] == 175, bytes[1] == 175,
               String(decoding: bytes.subdata(in: 32..<55), as: UTF8.self).hasPrefix("Intel Format")
         else {
-            throw WBError.unsupported("仅支持小端字节序的 Bio-Rad Quantity One 1SC 文件。")
+            throw WBError.unsupported(L10n.tr("仅支持小端字节序的 Bio-Rad Quantity One 1SC 文件。"))
         }
 
         var blocks: [UInt16: (start: Int, end: Int)] = [:]
@@ -552,7 +552,7 @@ enum ExposureCodec {
         }
 
         if (values["endian"] ?? 0) != 0 {
-            throw WBError.unsupported("暂不支持这种 1SC 像素字节序。")
+            throw WBError.unsupported(L10n.tr("暂不支持这种 1SC 像素字节序。"))
         }
         guard let w = values["nxpix"], let h = values["nypix"], let bpp = values["bytes_per_pix"] else {
             throw bad()
@@ -584,10 +584,10 @@ enum ExposureCodec {
                 continue
             }
             guard p + 36 + n <= bytes.count else {
-                throw WBError.invalidData("CLX 中的像素数据不完整。")
+                throw WBError.invalidData(L10n.tr("CLX 中的像素数据不完整。"))
             }
             guard planes.count < maxPlanes else {
-                throw WBError.limitExceeded("CLX 包含过多图像。")
+                throw WBError.limitExceeded(L10n.tr("CLX 包含过多图像。"))
             }
             planes.append(RawPlane(
                 width: w,
@@ -601,7 +601,7 @@ enum ExposureCodec {
             p += 36 + n
         }
         guard !planes.isEmpty else {
-            throw WBError.invalidData("未找到完整的 CLX 灰度图。可用仪器软件导出 16 位 TIFF 后打开。")
+            throw WBError.invalidData(L10n.tr("未找到完整的 CLX 灰度图。可用仪器软件导出 16 位 TIFF 后打开。"))
         }
         return planes
     }
@@ -621,14 +621,14 @@ enum ExposureCodec {
                   bytes.subdata(in: start..<(start + prefix.count)) == prefix,
                   ZlibCodec.crc32(bytes.subdata(in: 0..<footer)) == bytes.readUInt32LE(at: footer + 4)
             else {
-                throw WBError.invalidData("派生记录不完整或校验失败，无法确认图像来源。")
+                throw WBError.invalidData(L10n.tr("派生记录不完整或校验失败，无法确认图像来源。"))
             }
             let jsonData = bytes.subdata(in: (footer - n)..<footer)
             guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
                   let label = obj["processingLabel"] as? String,
                   label == derivedBadge || label == legacyDerivedBadge
             else {
-                throw WBError.invalidData("派生记录不完整或校验失败，无法确认图像来源。")
+                throw WBError.invalidData(L10n.tr("派生记录不完整或校验失败，无法确认图像来源。"))
             }
             metadata.derived = true
             return bytes.subdata(in: 0..<start)
@@ -650,7 +650,7 @@ enum ExposureCodec {
         rotationDegrees: Double = 0.0
     ) throws -> Data {
         guard w > 0, h > 0, w <= 65_536, h <= 65_536, w * h <= maxTotalPixels, pixels.count == w * h else {
-            throw WBError.invalidData("SCN 导出需要尺寸一致的单帧 16 位灰度图。")
+            throw WBError.invalidData(L10n.tr("SCN 导出需要尺寸一致的单帧 16 位灰度图。"))
         }
 
         let now = Date()
@@ -712,7 +712,7 @@ enum ExposureCodec {
             .replacingOccurrences(of: "<", with: "\\u003c")
             .replacingOccurrences(of: ">", with: "\\u003e")
             .replacingOccurrences(of: "&", with: "\\u0026")
-        guard history.utf8.count <= 1024 * 1024 else { throw WBError.limitExceeded("SCN 转换记录过大。") }
+        guard history.utf8.count <= 1024 * 1024 else { throw WBError.limitExceeded(L10n.tr("SCN 转换记录过大。")) }
 
         let escapedSource = xmlEscape(leaf)
         let author = "<FileAuthoringInfo><applicationName>Open WB</applicationName><version>\(xmlEscape(appVer))</version></FileAuthoringInfo>"
@@ -808,7 +808,7 @@ enum ExposureCodec {
               verified[0].height == h,
               verified[0].pixels == pixels
         else {
-            throw WBError.verificationFailed("SCN 转换结果自检失败，未写入文件。")
+            throw WBError.verificationFailed(L10n.tr("SCN 转换结果自检失败，未写入文件。"))
         }
         return out
     }

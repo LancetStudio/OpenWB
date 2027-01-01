@@ -14,6 +14,15 @@ enum WBToolMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var localizedTitle: String {
+        switch self {
+        case .browse: return L10n.tr("浏览")
+        case .rotate: return L10n.tr("旋转")
+        case .lane: return L10n.tr("泳道")
+        case .marker: return L10n.tr("Marker")
+        }
+    }
+
     var symbol: String {
         switch self {
         case .browse: return "hand.draw"
@@ -25,10 +34,10 @@ enum WBToolMode: String, CaseIterable, Identifiable {
 
     var hint: String {
         switch self {
-        case .browse: return "拖动平移 · 滚轮或双指缩放"
-        case .rotate: return "画布任意处拖动或双指自由旋转 · ⇧ 每 15° 吸附 · ←/→ 微调 0.1°"
-        case .lane: return "横向拖动画泳道 · 拖动边线可微调 · ⌘⌫ 删除选中泳道"
-        case .marker: return "拖动对齐 Marker · 方向键微调（⇧ 10 px）"
+        case .browse: return L10n.tr("拖动平移 · 滚轮或双指缩放")
+        case .rotate: return L10n.tr("画布任意处拖动或双指自由旋转 · ⇧ 每 15° 吸附 · ←/→ 微调 0.1°")
+        case .lane: return L10n.tr("横向拖动画泳道 · 拖动边线可微调 · ⌘⌫ 删除选中泳道")
+        case .marker: return L10n.tr("拖动对齐 Marker · 方向键微调（⇧ 10 px）")
         }
     }
 }
@@ -40,10 +49,50 @@ enum InspectorTab: Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
     var title: String {
         switch self {
-        case .displayAndMarker: return "显示与 Marker"
-        case .lanesAndExport: return "泳道与导出"
+        case .displayAndMarker: return L10n.tr("显示与 Marker")
+        case .lanesAndExport: return L10n.tr("泳道与导出")
         }
     }
+}
+
+enum WBDiscardAction: Sendable {
+    case quitApp
+    case closeWindow
+    case closeFrame(String)
+    case clearWorkspace
+
+    var discardWarningText: String {
+        switch self {
+        case .quitApp:
+            return L10n.tr("退出 OpenWB 将放弃未保存的项目图像变更、色阶、Marker 或泳道标注。")
+        case .closeWindow:
+            return L10n.tr("关闭窗口将放弃未保存的项目图像变更、色阶、Marker 或泳道标注。")
+        case .closeFrame(let name):
+            return L10n.fmt("关闭「%@」将放弃未保存的项目图像变更、色阶、Marker 或泳道标注。", name)
+        case .clearWorkspace:
+            return L10n.tr("清空工作区将放弃未保存的项目图像变更、色阶、Marker 或泳道标注。")
+        }
+    }
+
+    var lockedDiscardWarningText: String {
+        switch self {
+        case .quitApp:
+            return L10n.tr("当前试用已结束或尚未解锁，无法直接保存项目。请先解锁后再保存，否则退出 OpenWB 将放弃未保存的更改。")
+        case .closeWindow:
+            return L10n.tr("当前试用已结束或尚未解锁，无法直接保存项目。请先解锁后再保存，否则关闭窗口将放弃未保存的更改。")
+        case .closeFrame(let name):
+            return L10n.fmt("当前试用已结束或尚未解锁，无法直接保存项目。请先解锁后再保存，否则关闭「%@」将放弃未保存的更改。", name)
+        case .clearWorkspace:
+            return L10n.tr("当前试用已结束或尚未解锁，无法直接保存项目。请先解锁后再保存，否则清空工作区将放弃未保存的更改。")
+        }
+    }
+}
+
+struct WBDiscardAlertConfig: Equatable, Sendable {
+    let messageText: String
+    let informativeText: String
+    let buttons: [String]
+    let allowsSave: Bool
 }
 
 enum WBLaneTextField: Hashable, Sendable {
@@ -88,6 +137,7 @@ final class AppState: ObservableObject {
     @Published var activeFrameID: UUID? = nil {
         didSet {
             if activeFrameID != oldValue {
+                commitAndResignMainWindowTextFocus()
                 endLaneTextEdit()
                 cancelRotationSession(rerender: false)
                 if activeTool == .marker && activeFrame?.marker == nil {
@@ -159,26 +209,75 @@ final class AppState: ObservableObject {
         "\(frame.id.uuidString):\(frame.unrotatedDisplaySignature)"
     }
 
-    // Activity & sheets
-    @Published var isBusy: Bool = false {
-        didSet {
-            if isBusy {
-                cancelRotationSession(rerender: false)
-            } else if !pendingOpenURLs.isEmpty {
-                Task { @MainActor in
-                    guard !self.isBusy, !self.pendingOpenURLs.isEmpty else { return }
-                    let next = self.pendingOpenURLs
-                    self.pendingOpenURLs.removeAll()
-                    self.openURLs(next)
-                }
+    // Activity & sheets (reference-counted busy state so overlapping work never clears early)
+    @Published private(set) var busyCount: Int = 0
+    private var activeBusyTokens: [(token: Int, label: String)] = []
+    private var nextBusyToken: Int = 1
+
+    var isBusy: Bool {
+        get { busyCount > 0 }
+        set {
+            if newValue {
+                _ = beginBusy(label: busyLabel)
+            } else if let last = activeBusyTokens.last {
+                endBusy(token: last.token)
             }
         }
     }
+
+    @discardableResult
+    func beginBusy(label: String) -> Int {
+        let wasBusy = busyCount > 0
+        let token = nextBusyToken
+        nextBusyToken &+= 1
+        activeBusyTokens.append((token: token, label: label))
+        busyCount = activeBusyTokens.count
+        busyLabel = label
+        if !wasBusy {
+            cancelRotationSession(rerender: false)
+        }
+        return token
+    }
+
+    func endBusy(token: Int) {
+        guard let idx = activeBusyTokens.firstIndex(where: { $0.token == token }) else { return }
+        activeBusyTokens.remove(at: idx)
+        busyCount = activeBusyTokens.count
+        busyLabel = activeBusyTokens.last?.label ?? ""
+        if busyCount == 0 && !pendingOpenURLs.isEmpty {
+            Task { @MainActor in
+                guard !self.isBusy, !self.pendingOpenURLs.isEmpty else { return }
+                let next = self.pendingOpenURLs
+                self.pendingOpenURLs.removeAll()
+                self.openURLs(next)
+            }
+        }
+    }
+
     @Published var busyLabel: String = ""
     @Published var statusBanner: String? = nil
     @Published var errorMessage: String? = nil
     @Published var showingExportSheet: Bool = false
     @Published var exportOptions: WBExportOptions = WBExportOptions()
+
+    // Interface language (System / Simplified Chinese / English)
+    @Published var appLanguage: AppLanguage = L10n.currentLanguage
+
+    var effectiveLocale: Locale {
+        L10n.effectiveLocale(for: appLanguage)
+    }
+
+    func setAppLanguage(_ language: AppLanguage) {
+        L10n.setLanguage(language)
+        appLanguage = language
+    }
+
+    /// Optional hook wired by `OpenWBApp` to commit and resign any active field editor in the main window.
+    var endMainWindowTextEditing: (() -> Void)?
+
+    func commitAndResignMainWindowTextFocus() {
+        endMainWindowTextEditing?()
+    }
 
     // Project persistence & protected source file guard (never overwrite opened originals or legacy projects)
     @Published var currentProjectURL: URL? = nil
@@ -360,8 +459,9 @@ final class AppState: ObservableObject {
 
     func zoomAround(factor: CGFloat, anchor: CGPoint, viewportSize: CGSize) {
         guard let frame = activeFrame else { return }
-        let oldScale = effectiveDisplayScale(frame: frame, viewport: viewportSize)
-        let minimum = min(0.01, fitScale(frame: frame, viewport: viewportSize) / 2)
+        let comparing = isComparingOriginal
+        let oldScale = effectiveDisplayScale(frame: frame, viewport: viewportSize, original: comparing)
+        let minimum = min(0.01, fitScale(frame: frame, viewport: viewportSize, original: comparing) / 2)
         let newZoom = min(24.0, max(minimum, oldScale * factor))
         let ratio = newZoom / oldScale
         let cx = viewportSize.width / 2
@@ -400,7 +500,8 @@ final class AppState: ObservableObject {
     }
 
     func beginContinuousEdit() {
-        guard canWork, activeIndex != nil else { return }
+        guard canWork, !isBusy, activeIndex != nil else { return }
+        commitAndResignMainWindowTextFocus()
         isEditingContinuously = true
         continuousStateID = nil
     }
@@ -531,13 +632,17 @@ final class AppState: ObservableObject {
     }
 
     func undo() {
-        guard canWork, let idx = activeIndex, let prev = frames[idx].past.popLast() else { return }
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
+        guard let idx = activeIndex, let prev = frames[idx].past.popLast() else { return }
         frames[idx].future.append(frames[idx].snapshot())
         restoreSnapshot(prev, at: idx)
     }
 
     func redo() {
-        guard canWork, let idx = activeIndex, let next = frames[idx].future.popLast() else { return }
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
+        guard let idx = activeIndex, let next = frames[idx].future.popLast() else { return }
         frames[idx].past.append(frames[idx].snapshot())
         restoreSnapshot(next, at: idx)
     }
@@ -561,7 +666,9 @@ final class AppState: ObservableObject {
     // MARK: - Display Adjustments (Global Non-Destructive Only)
 
     func applyAutoLevels() {
-        guard canWork, let idx = activeIndex else { return }
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
+        guard let idx = activeIndex else { return }
         let f = frames[idx]
         guard f.lo != f.autoLo || f.hi != f.autoHi || f.midtone != 0 || f.useCalibration else { return }
         endLaneTextEdit()
@@ -575,7 +682,9 @@ final class AppState: ObservableObject {
     }
 
     func resetDisplay() {
-        guard canWork, let idx = activeIndex else { return }
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
+        guard let idx = activeIndex else { return }
         let initD = frames[idx].initialDisplay
         let f = frames[idx]
         let wasRotated = f.isRotated
@@ -597,11 +706,12 @@ final class AppState: ObservableObject {
         }
         scheduleRender(debounceMs: 0)
         refreshThumbnail(for: frames[idx])
-        showBanner("已恢复导入时的默认显示参数")
+        showBanner(L10n.tr("已恢复导入时的默认显示参数"))
     }
 
     func toggleInvert() {
-        guard canWork else { return }
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
         mutateActive(rerender: true) { f in
             f.displayInverted.toggle()
         }
@@ -616,7 +726,8 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func beginRotationDrag() -> Int {
-        guard canWork, activeFrame != nil else { return 0 }
+        guard canWork, !isBusy, activeFrame != nil else { return 0 }
+        commitAndResignMainWindowTextFocus()
         rotationSessionToken &+= 1
         if rotationSessionToken == 0 { rotationSessionToken = 1 }
         let token = rotationSessionToken
@@ -705,7 +816,7 @@ final class AppState: ObservableObject {
             height: frames[idx].height,
             rotationDegrees: nextDeg
         ) != nil else {
-            showBanner("该图像旋转至此角度时尺寸超过上限，已保留原角度（仍支持 90° 无损转向）")
+            showBanner(L10n.tr("该图像旋转至此角度时尺寸超过上限，已保留原角度（仍支持 90° 无损转向）"))
             return
         }
         let canSkipLiveCPU = continuous && isAdjustingRotation &&
@@ -737,6 +848,8 @@ final class AppState: ObservableObject {
     }
 
     func rotateBy(_ deltaDegrees: Double) {
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
         guard let f = activeFrame else { return }
         cancelRotationSession(rerender: false)
         var next = WBDisplayEngine.normalizeRotation(f.rotationDegrees + deltaDegrees)
@@ -757,6 +870,8 @@ final class AppState: ObservableObject {
     }
 
     func resetRotation() {
+        guard canWork, !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
         cancelRotationSession(rerender: false)
         applyRotation(degrees: 0.0, continuous: false)
     }
@@ -766,7 +881,7 @@ final class AppState: ObservableObject {
     func presentImportMarkerPanel() {
         guard checkCanWorkForAction(), !isBusy, activeFrame != nil else { return }
         let panel = NSOpenPanel()
-        panel.title = "选择 Marker 图像"
+        panel.title = L10n.tr("选择 Marker 图像")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -779,8 +894,7 @@ final class AppState: ObservableObject {
     func importMarker(from url: URL) {
         guard checkCanWorkForAction(), !isBusy, let targetID = activeFrame?.id, let targetFrame = activeFrame else { return }
         let generation = workspaceGeneration
-        isBusy = true
-        busyLabel = "正在读取 Marker \(url.lastPathComponent)…"
+        let busyToken = beginBusy(label: L10n.fmt("正在读取 Marker %@…", url.lastPathComponent))
         let tw = targetFrame.displayWidth
         let th = targetFrame.displayHeight
         let budget = max(0, WBFileLoader.maxSharedDecodedBytes - WBFileLoader.workspaceBytes(frames))
@@ -791,7 +905,7 @@ final class AppState: ObservableObject {
             do {
                 let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .fileResourceIdentifierKey])
                 if let size = rv?.fileSize, size > WBFileLoader.maxSingleFileBytes {
-                    throw WBError.limitExceeded("Marker 文件超过 384 MiB 上限。")
+                    throw WBError.limitExceeded(L10n.tr("Marker 文件超过 384 MiB 上限。"))
                 }
                 let data = try Data(contentsOf: url)
                 let res = try WBFileLoader.load(
@@ -802,15 +916,14 @@ final class AppState: ObservableObject {
                     remainingDecodedBytes: budget
                 )
                 guard let first = res.frames.first else {
-                    throw WBError.invalidData("未能从该文件中读取 Marker 图像。")
+                    throw WBError.invalidData(L10n.tr("未能从该文件中读取 Marker 图像。"))
                 }
                 let marker = WBFileLoader.makeMarker(from: first, targetWidth: tw, targetHeight: th)
                 let multiple = res.frames.count > 1
                 let keys = Self.sourceKeys(for: url, values: rv)
                 await MainActor.run {
                     defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
+                        self.endBusy(token: busyToken)
                     }
                     guard self.workspaceGeneration == generation else { return }
                     guard self.checkCanWorkForAction(), let idx = self.frames.firstIndex(where: { $0.id == targetID }) else { return }
@@ -818,7 +931,7 @@ final class AppState: ObservableObject {
                     // Do not subtract the replaced marker because recordUndo retains its immutable buffer in history.
                     let liveUsed = WBFileLoader.workspaceBytes(self.frames) + markerBytes
                     guard liveUsed <= WBFileLoader.maxSharedDecodedBytes else {
-                        self.errorMessage = "导入 Marker 失败：工作区内存预算已满，请先关闭部分图像。"
+                        self.errorMessage = L10n.tr("导入 Marker 失败：工作区内存预算已满，请先关闭部分图像。")
                         return
                     }
                     self.protectedSources.formUnion(keys)
@@ -829,19 +942,18 @@ final class AppState: ObservableObject {
                     self.activeTool = .marker
                     self.scheduleMarkerRender()
                     if multiple {
-                        self.showBanner("已载入第一个通道作为 Marker")
+                        self.showBanner(L10n.tr("已载入第一个通道作为 Marker"))
                     } else {
-                        self.showBanner("已导入 Marker：\(marker.name)")
+                        self.showBanner(L10n.fmt("已导入 Marker：%@", marker.name))
                     }
                 }
             } catch {
                 await MainActor.run {
                     defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
+                        self.endBusy(token: busyToken)
                     }
                     guard self.workspaceGeneration == generation else { return }
-                    self.errorMessage = "导入 Marker 失败：\(error.localizedDescription)"
+                    self.errorMessage = L10n.fmt("导入 Marker 失败：%@", error.localizedDescription)
                 }
             }
         }
@@ -885,10 +997,10 @@ final class AppState: ObservableObject {
     // MARK: - Lane Controls
 
     func addLane(x0: Double, x1: Double) {
-        guard canWork, let idx = activeIndex else { return }
+        guard canWork, !isBusy, let idx = activeIndex else { return }
         let f = frames[idx]
         guard f.lanes.count < 1024 else {
-            showBanner("每张图像最多添加 1024 个泳道")
+            showBanner(L10n.tr("每张图像最多添加 1024 个泳道"))
             return
         }
         let lo = min(Double(f.displayWidth), max(0, min(x0, x1).rounded()))
@@ -905,12 +1017,12 @@ final class AppState: ObservableObject {
     }
 
     func sortLanesKeepingSelection() {
-        guard canWork, let idx = activeIndex else { return }
+        guard canWork, !isBusy, let idx = activeIndex else { return }
         frames[idx].lanes.sort { $0.x < $1.x }
     }
 
     func deleteLane(id: UUID) {
-        guard canWork, let idx = activeIndex else { return }
+        guard canWork, !isBusy, let idx = activeIndex else { return }
         guard frames[idx].lanes.contains(where: { $0.id == id }) else { return }
         endLaneTextEdit()
         recordUndo(at: idx)
@@ -930,7 +1042,7 @@ final class AppState: ObservableObject {
     }
 
     func clearLanes() {
-        guard canWork, let idx = activeIndex,
+        guard canWork, !isBusy, let idx = activeIndex,
               !frames[idx].lanes.isEmpty || frames[idx].laneAnchor != nil else { return }
         endLaneTextEdit()
         recordUndo(at: idx)
@@ -951,9 +1063,9 @@ final class AppState: ObservableObject {
     }
 
     func presentOpenImagePanel() {
-        guard checkCanWorkForAction() else { return }
+        guard checkCanWorkForAction(), !isBusy else { return }
         let panel = NSOpenPanel()
-        panel.title = "打开 Western Blot 曝光图或项目"
+        panel.title = L10n.tr("打开 Western Blot 曝光图或项目")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
@@ -964,9 +1076,9 @@ final class AppState: ObservableObject {
     }
 
     func presentOpenProjectPanel() {
-        guard checkCanWorkForAction() else { return }
+        guard checkCanWorkForAction(), !isBusy else { return }
         let panel = NSOpenPanel()
-        panel.title = "打开 OpenWB 项目 (.openwb / .magicwb)"
+        panel.title = L10n.tr("打开 OpenWB 项目 (.openwb / .magicwb)")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -1001,8 +1113,7 @@ final class AppState: ObservableObject {
         let currentBytes = WBFileLoader.workspaceBytes(frames)
         let currentCount = frames.count
         let hadExistingFrames = !frames.isEmpty
-        isBusy = true
-        busyLabel = "正在读取 \(urls.first?.lastPathComponent ?? "文件")…"
+        let busyToken = beginBusy(label: L10n.fmt("正在读取 %@…", urls.first?.lastPathComponent ?? L10n.tr("文件")))
 
         Task.detached(priority: .userInitiated) {
             var loadedFrames: [WBFrame] = []
@@ -1021,7 +1132,7 @@ final class AppState: ObservableObject {
                 do {
                     let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .fileResourceIdentifierKey])
                     if let sz = rv?.fileSize, sz > WBFileLoader.maxSingleFileBytes {
-                        throw WBError.limitExceeded("单个文件不能超过 384 MiB。")
+                        throw WBError.limitExceeded(L10n.tr("单个文件不能超过 384 MiB。"))
                     }
                     let bytes = try Data(contentsOf: url)
                     let ext = url.pathExtension.lowercased()
@@ -1034,11 +1145,11 @@ final class AppState: ObservableObject {
                         remainingDecodedBytes: remainingBudget
                     )
                     if currentCount + loadedFrames.count + res.frames.count > WBFileLoader.maxWorkspaceFrames {
-                        throw WBError.limitExceeded("工作区最多同时容纳 512 张图像。")
+                        throw WBError.limitExceeded(L10n.tr("工作区最多同时容纳 512 张图像。"))
                     }
                     let used = WBFileLoader.workspaceBytes(res.frames)
                     guard used <= remainingBudget else {
-                        throw WBError.limitExceeded("工作区内存预算已满，请分批导入。")
+                        throw WBError.limitExceeded(L10n.tr("工作区内存预算已满，请分批导入。"))
                     }
                     remainingBudget -= used
                     loadedFrames.append(contentsOf: res.frames)
@@ -1050,7 +1161,7 @@ final class AppState: ObservableObject {
                     newProtectedSources.formUnion(Self.sourceKeys(for: url, values: rv))
                     if isProject { openedProjectURL = url }
                 } catch {
-                    errors.append("\(url.lastPathComponent)：\(error.localizedDescription)")
+                    errors.append(L10n.fmt("%@：%@", url.lastPathComponent, error.localizedDescription))
                 }
             }
 
@@ -1063,10 +1174,10 @@ final class AppState: ObservableObject {
 
             var finalWarnings = allWarnings
             if !loadedFrames.isEmpty && hasCLX && (!finalWarnings.isEmpty || !errors.isEmpty) {
-                finalWarnings.append("CLX 为试验性读取，请与仪器软件核对尺寸和灰度。")
+                finalWarnings.append(L10n.tr("CLX 为试验性读取，请与仪器软件核对尺寸和灰度。"))
             }
             if !errors.isEmpty {
-                let prefix = loadedFrames.isEmpty ? "" : "部分文件未能打开：\n"
+                let prefix = loadedFrames.isEmpty ? "" : L10n.tr("部分文件未能打开：\n")
                 finalWarnings.append(prefix + errors.prefix(5).joined(separator: "\n"))
             }
 
@@ -1082,8 +1193,7 @@ final class AppState: ObservableObject {
 
             await MainActor.run {
                 defer {
-                    self.isBusy = false
-                    self.busyLabel = ""
+                    self.endBusy(token: busyToken)
                 }
                 guard self.workspaceGeneration == generation else { return }
                 guard self.checkCanWorkForAction() else { return }
@@ -1109,14 +1219,17 @@ final class AppState: ObservableObject {
 
                     let hasDerived = finalLoadedFrames.contains(where: \.isDerived)
                     if finalHasCLX {
-                        let note = "CLX 为试验性读取，请与仪器软件核对尺寸和灰度。"
                         if !finalHasWarningsOrErrors {
-                            self.showBanner(hasDerived ? "含派生副本。\(note)" : note)
+                            if hasDerived {
+                                self.showBanner(L10n.tr("含派生副本。CLX 为试验性读取，请与仪器软件核对尺寸和灰度。"))
+                            } else {
+                                self.showBanner(L10n.tr("CLX 为试验性读取，请与仪器软件核对尺寸和灰度。"))
+                            }
                         }
                     } else if hasDerived {
-                        self.showBanner("已打开派生副本，图像包含转换或处理记录。")
+                        self.showBanner(L10n.tr("已打开派生副本，图像包含转换或处理记录。"))
                     } else if finalLoadedFrames.count > 1 {
-                        self.showBanner("已导入 \(finalLoadedFrames.count) 个图像通道")
+                        self.showBanner(L10n.fmt("已导入 %lld 个图像通道", finalLoadedFrames.count))
                     }
                 }
 
@@ -1141,20 +1254,43 @@ final class AppState: ObservableObject {
         return !protectedSources.isDisjoint(with: Self.sourceKeys(for: url, values: values))
     }
 
+    nonisolated static func discardAlertConfiguration(canWork: Bool, action: WBDiscardAction) -> WBDiscardAlertConfig {
+        if canWork {
+            return WBDiscardAlertConfig(
+                messageText: L10n.tr("当前有尚未保存的更改"),
+                informativeText: action.discardWarningText,
+                buttons: [L10n.tr("保存项目…"), L10n.tr("不保存并继续"), L10n.tr("取消")],
+                allowsSave: true
+            )
+        } else {
+            return WBDiscardAlertConfig(
+                messageText: L10n.tr("当前有尚未保存的更改"),
+                informativeText: action.lockedDiscardWarningText,
+                buttons: [L10n.tr("返回解锁"), L10n.tr("不保存并继续")],
+                allowsSave: false
+            )
+        }
+    }
+
     /// Prompts user before discarding unsaved edits. Returns `true` if caller may proceed.
-    func confirmDiscardIfNeeded(for targets: [WBFrame], actionLabel: String) -> Bool {
+    /// When `!canWork` (e.g. trial expired or license revoked), omits the non-functional Save button
+    /// and offers Return to Unlock (cancel) or Discard and Continue.
+    func confirmDiscardIfNeeded(for targets: [WBFrame], action: WBDiscardAction) -> Bool {
         let discardingProjectChanges = targets.count == frames.count && projectContentsChanged
         guard discardingProjectChanges || targets.contains(where: \.isDirty) else { return true }
+        let config = Self.discardAlertConfiguration(canWork: checkCanWorkForAction(), action: action)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "当前有尚未保存的更改"
-        alert.informativeText = "\(actionLabel)将放弃未保存的项目图像变更、色阶、Marker 或泳道标注。"
-        alert.addButton(withTitle: "保存项目…")
-        alert.addButton(withTitle: "不保存并继续")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = config.messageText
+        alert.informativeText = config.informativeText
+        for title in config.buttons {
+            alert.addButton(withTitle: title)
+        }
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            saveProject()
+            if config.allowsSave {
+                saveProject()
+            }
             return false
         case .alertSecondButtonReturn:
             return true
@@ -1165,7 +1301,7 @@ final class AppState: ObservableObject {
 
     func removeFrame(_ id: UUID) {
         guard !isBusy, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
-        guard confirmDiscardIfNeeded(for: [frames[idx]], actionLabel: "关闭「\(frames[idx].name)」") else { return }
+        guard confirmDiscardIfNeeded(for: [frames[idx]], action: .closeFrame(frames[idx].name)) else { return }
         endLaneTextEdit()
         frames.remove(at: idx)
         thumbnails.removeValue(forKey: id)
@@ -1180,7 +1316,7 @@ final class AppState: ObservableObject {
     func clearWorkspace(confirmed: Bool = false) {
         if !confirmed {
             guard !isBusy else { return }
-            guard confirmDiscardIfNeeded(for: frames, actionLabel: "清空工作区") else { return }
+            guard confirmDiscardIfNeeded(for: frames, action: .clearWorkspace) else { return }
         }
         workspaceGeneration &+= 1
         renderGeneration += 1
@@ -1312,8 +1448,8 @@ final class AppState: ObservableObject {
 
     func chooseCopyOutputFolder() {
         let panel = NSOpenPanel()
-        panel.title = "选择「保存副本」默认输出目录"
-        panel.prompt = "授权此目录"
+        panel.title = L10n.tr("选择「保存副本」默认输出目录")
+        panel.prompt = L10n.tr("授权此目录")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -1328,9 +1464,9 @@ final class AppState: ObservableObject {
                 )
                 UserDefaults.standard.set(data, forKey: Self.copyBookmarkKey)
                 copyFolderPathDisplay = url.path
-                showBanner("已授权副本输出目录：\(url.lastPathComponent)")
+                showBanner(L10n.fmt("已授权副本输出目录：%@", url.lastPathComponent))
             } catch {
-                errorMessage = "保存目录授权失败：\(error.localizedDescription)"
+                errorMessage = L10n.fmt("保存目录授权失败：%@", error.localizedDescription)
             }
         }
     }
@@ -1443,7 +1579,7 @@ final class AppState: ObservableObject {
 
         func verifyTempIdentity() throws {
             guard let expected = tempIdentity else {
-                throw WBError.invalidData("临时文件身份不可用，已中止保存。")
+                throw WBError.invalidData(L10n.tr("临时文件身份不可用，已中止保存。"))
             }
             let matched = tempURL.withUnsafeFileSystemRepresentation { cPath -> Bool in
                 guard let cPath else { return false }
@@ -1452,7 +1588,7 @@ final class AppState: ObservableObject {
             }
             guard matched else {
                 tempStaged = false
-                throw WBError.invalidData("临时文件已被外部修改，已中止保存。")
+                throw WBError.invalidData(L10n.tr("临时文件已被外部修改，已中止保存。"))
             }
         }
 
@@ -1502,57 +1638,49 @@ final class AppState: ObservableObject {
                 continue
             }
         }
-        throw WBError.limitExceeded("同名副本数量过多，请整理输出目录。")
+        throw WBError.limitExceeded(L10n.tr("同名副本数量过多，请整理输出目录。"))
     }
 
     // MARK: - Save Copy (⇧⌘S), Save Project (⌘S), & Export Sheet (⌘E / ⇧⌘E)
 
     func saveCopy() {
-        guard checkCanWorkForAction(), !isBusy, let frame = activeFrame else { return }
+        guard checkCanWorkForAction(), !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
+        guard let frame = activeFrame else { return }
         let (suggestedName, isTIFF) = WBExporter.suggestedSaveCopyName(for: frame)
 
         // If the user explicitly authorized a Copy Output Folder bookmark, save directly & exclusively there.
         if let authorizedDir = resolveCopyFolderURL() {
             let generation = workspaceGeneration
-            isBusy = true
-            busyLabel = "正在生成并校验显示副本…"
+            let busyToken = beginBusy(label: L10n.tr("正在生成并校验显示副本…"))
             Task.detached(priority: .userInitiated) {
                 do {
                     let data = try WBExporter.encodeSaveCopy(frame: frame)
                     let allowed = await MainActor.run { self.checkCanWorkForAction() }
                     guard allowed else {
                         await MainActor.run {
-                            defer {
-                                self.isBusy = false
-                                self.busyLabel = ""
-                            }
+                            defer { self.endBusy(token: busyToken) }
                             guard self.workspaceGeneration == generation else { return }
-                            self.errorMessage = "试用已到期或授权已失效，未写入文件；当前工作区已保留。"
+                            self.errorMessage = L10n.tr("试用已到期或授权已失效，未写入文件；当前工作区已保留。")
                         }
                         return
                     }
                     let scoped = authorizedDir.startAccessingSecurityScopedResource()
                     defer { if scoped { authorizedDir.stopAccessingSecurityScopedResource() } }
                     guard scoped else {
-                        throw WBError.invalidData("已授权目录权限已失效，请在「设置」中重新选择输出目录。")
+                        throw WBError.invalidData(L10n.tr("已授权目录权限已失效，请在「设置」中重新选择输出目录。"))
                     }
                     let writtenURL = try Self.writeExclusively(data: data, preferredName: suggestedName, in: authorizedDir)
                     await MainActor.run {
-                        defer {
-                            self.isBusy = false
-                            self.busyLabel = ""
-                        }
+                        defer { self.endBusy(token: busyToken) }
                         guard self.workspaceGeneration == generation else { return }
-                        self.showBanner("已保存副本：\(writtenURL.lastPathComponent)")
+                        self.showBanner(L10n.fmt("已保存副本：%@", writtenURL.lastPathComponent))
                     }
                 } catch {
                     await MainActor.run {
-                        defer {
-                            self.isBusy = false
-                            self.busyLabel = ""
-                        }
+                        defer { self.endBusy(token: busyToken) }
                         guard self.workspaceGeneration == generation else { return }
-                        self.errorMessage = "保存副本失败：\(error.localizedDescription)"
+                        self.errorMessage = L10n.fmt("保存副本失败：%@", error.localizedDescription)
                     }
                 }
             }
@@ -1560,35 +1688,36 @@ final class AppState: ObservableObject {
         }
 
         // Sandbox-compliant NSSavePanel pre-filled with unique non-clobbering name and source parent suggestion.
+        let preModalGeneration = workspaceGeneration
+        let targetFrameID = frame.id
         let panel = NSSavePanel()
-        panel.title = "保存显示副本"
+        panel.title = L10n.tr("保存显示副本")
         panel.nameFieldStringValue = suggestedName
         panel.allowedContentTypes = [isTIFF ? .tiff : .png]
         if let srcDir = frame.sourceURL?.deletingLastPathComponent() {
             panel.directoryURL = srcDir
         }
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        // Re-check authorization, busy state, and workspace validity after modal loop returns.
+        guard checkCanWorkForAction(), !isBusy, workspaceGeneration == preModalGeneration,
+              let currentFrame = frames.first(where: { $0.id == targetFrameID }) else { return }
 
         if isProtectedDestination(destURL) {
-            errorMessage = "禁止覆盖已打开的原始文件或旧版项目，请选择新的文件名保存副本。"
+            errorMessage = L10n.tr("禁止覆盖已打开的原始文件或旧版项目，请选择新的文件名保存副本。")
             return
         }
 
         let generation = workspaceGeneration
-        isBusy = true
-        busyLabel = "正在生成并校验显示副本…"
+        let busyToken = beginBusy(label: L10n.tr("正在生成并校验显示副本…"))
         Task.detached(priority: .userInitiated) {
             do {
-                let data = try WBExporter.encodeSaveCopy(frame: frame)
+                let data = try WBExporter.encodeSaveCopy(frame: currentFrame)
                 let allowed = await MainActor.run { self.checkCanWorkForAction() }
                 guard allowed else {
                     await MainActor.run {
-                        defer {
-                            self.isBusy = false
-                            self.busyLabel = ""
-                        }
+                        defer { self.endBusy(token: busyToken) }
                         guard self.workspaceGeneration == generation else { return }
-                        self.errorMessage = "试用已到期或授权已失效，未写入文件；当前工作区已保留。"
+                        self.errorMessage = L10n.tr("试用已到期或授权已失效，未写入文件；当前工作区已保留。")
                     }
                     return
                 }
@@ -1596,21 +1725,15 @@ final class AppState: ObservableObject {
                 defer { if scoped { destURL.stopAccessingSecurityScopedResource() } }
                 try data.write(to: destURL, options: .atomic)
                 await MainActor.run {
-                    defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
-                    }
+                    defer { self.endBusy(token: busyToken) }
                     guard self.workspaceGeneration == generation else { return }
-                    self.showBanner("已保存副本：\(destURL.lastPathComponent)")
+                    self.showBanner(L10n.fmt("已保存副本：%@", destURL.lastPathComponent))
                 }
             } catch {
                 await MainActor.run {
-                    defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
-                    }
+                    defer { self.endBusy(token: busyToken) }
                     guard self.workspaceGeneration == generation else { return }
-                    self.errorMessage = "保存副本失败：\(error.localizedDescription)"
+                    self.errorMessage = L10n.fmt("保存副本失败：%@", error.localizedDescription)
                 }
             }
         }
@@ -1618,20 +1741,25 @@ final class AppState: ObservableObject {
 
     func saveProject(forceSaveAs: Bool = false) {
         guard checkCanWorkForAction(), !isBusy, !frames.isEmpty else { return }
+        // Commit & resign any active main-window text editor before saving so lane/level text and undo stay in sync.
+        commitAndResignMainWindowTextFocus()
         let targetURL: URL
         if !forceSaveAs, !mustSaveAsNewProject, let existing = currentProjectURL {
             targetURL = existing
         } else {
+            let preModalGeneration = workspaceGeneration
             let panel = NSSavePanel()
-            panel.title = mustSaveAsNewProject ? "另存为新 OpenWB 项目" : "保存 OpenWB 项目"
-            let base = frames.count == 1 ? WBFileLoader.stem(frames[0].name) : "OpenWB 项目"
+            panel.title = mustSaveAsNewProject ? L10n.tr("另存为新 OpenWB 项目") : L10n.tr("保存 OpenWB 项目")
+            let base = frames.count == 1 ? WBFileLoader.stem(frames[0].name) : L10n.tr("OpenWB 项目")
             panel.nameFieldStringValue = "\(base).openwb"
             if let projType = UTType(filenameExtension: "openwb") {
                 panel.allowedContentTypes = [projType]
             }
             guard panel.runModal() == .OK, let chosen = panel.url else { return }
+            // Re-check authorization, busy state, and workspace validity after modal loop returns.
+            guard checkCanWorkForAction(), !isBusy, workspaceGeneration == preModalGeneration, !frames.isEmpty else { return }
             if chosen != currentProjectURL && isProtectedDestination(chosen) {
-                errorMessage = "禁止覆盖已导入的原件或来源项目，请另选新文件名保存。"
+                errorMessage = L10n.tr("禁止覆盖已导入的原件或来源项目，请另选新文件名保存。")
                 return
             }
             targetURL = chosen
@@ -1643,8 +1771,7 @@ final class AppState: ObservableObject {
         let generation = workspaceGeneration
         let snapshotFrames = frames
         let savedIDs = Dictionary(uniqueKeysWithValues: snapshotFrames.map { ($0.id, $0.stateID) })
-        isBusy = true
-        busyLabel = "正在保存项目…"
+        let busyToken = beginBusy(label: L10n.tr("正在保存项目…"))
 
         Task.detached(priority: .userInitiated) {
             do {
@@ -1652,12 +1779,9 @@ final class AppState: ObservableObject {
                 let allowed = await MainActor.run { self.checkCanWorkForAction() }
                 guard allowed else {
                     await MainActor.run {
-                        defer {
-                            self.isBusy = false
-                            self.busyLabel = ""
-                        }
+                        defer { self.endBusy(token: busyToken) }
                         guard self.workspaceGeneration == generation else { return }
-                        self.errorMessage = "试用已到期或授权已失效，项目未写入；当前工作区已保留。"
+                        self.errorMessage = L10n.tr("试用已到期或授权已失效，项目未写入；当前工作区已保留。")
                     }
                     return
                 }
@@ -1667,10 +1791,7 @@ final class AppState: ObservableObject {
                 let values = try? targetURL.resourceValues(forKeys: [.fileResourceIdentifierKey])
                 let savedKeys = Self.sourceKeys(for: targetURL, values: values)
                 await MainActor.run {
-                    defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
-                    }
+                    defer { self.endBusy(token: busyToken) }
                     guard self.workspaceGeneration == generation else { return }
                     self.currentProjectURL = targetURL
                     self.protectedSources.formUnion(savedKeys)
@@ -1681,23 +1802,22 @@ final class AppState: ObservableObject {
                             self.frames[i].savedStateID = sid
                         }
                     }
-                    self.showBanner("已保存项目：\(targetURL.lastPathComponent)")
+                    self.showBanner(L10n.fmt("已保存项目：%@", targetURL.lastPathComponent))
                 }
             } catch {
                 await MainActor.run {
-                    defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
-                    }
+                    defer { self.endBusy(token: busyToken) }
                     guard self.workspaceGeneration == generation else { return }
-                    self.errorMessage = "保存项目失败：\(error.localizedDescription)"
+                    self.errorMessage = L10n.fmt("保存项目失败：%@", error.localizedDescription)
                 }
             }
         }
     }
 
     func presentExportSheet(isMerge: Bool) {
-        guard checkCanWorkForAction(), let frame = activeFrame else { return }
+        guard checkCanWorkForAction(), !isBusy else { return }
+        commitAndResignMainWindowTextFocus()
+        guard let frame = activeFrame else { return }
         var opts = WBExportOptions()
         opts.isMerge = isMerge
         opts.format = .png
@@ -1743,8 +1863,11 @@ final class AppState: ObservableObject {
             return
         }
 
+        let preModalGeneration = workspaceGeneration
+        let targetFrameID = frame.id
+        let zipArchiveID = zipArchive?.id
         let panel = NSSavePanel()
-        panel.title = opts.isMerge ? "导出合并图" : "导出图像"
+        panel.title = opts.isMerge ? L10n.tr("导出合并图") : L10n.tr("导出图像")
         if let zipArchive {
             panel.nameFieldStringValue = "\(WBFileLoader.stem(zipArchive.name))_OpenWB.zip"
             panel.allowedContentTypes = [.zip]
@@ -1752,13 +1875,13 @@ final class AppState: ObservableObject {
             let previewName: String
             switch opts.format {
             case .rawTIFF16:
-                previewName = "\(WBFileLoader.stem(frame.name))_灰度.tif"
+                previewName = L10n.fmt("%@_灰度.tif", WBFileLoader.stem(frame.name))
             case .derivedSCN:
                 previewName = WBExporter.derivedFileName(stemName: frame.name, ext: "scn")
             case .derivedFCZ:
                 previewName = WBExporter.derivedFileName(stemName: frame.container?.name ?? frame.name, ext: "fcz")
             case .png, .tiff8, .tiff16:
-                let suffix = opts.isMerge ? "_合并" : "_显示"
+                let suffix = opts.isMerge ? L10n.tr("_合并") : L10n.tr("_显示")
                 previewName = "\(WBFileLoader.stem(frame.name))\(suffix).\(opts.format.fileExtension)"
             }
             panel.nameFieldStringValue = previewName
@@ -1772,28 +1895,44 @@ final class AppState: ObservableObject {
 
         showingExportSheet = false
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        // Re-check authorization, busy state, and workspace validity after modal loop returns.
+        guard checkCanWorkForAction(), !isBusy, workspaceGeneration == preModalGeneration else { return }
+        let resolvedFrame: WBFrame
+        let resolvedTargets: [WBFrame]
+        let resolvedArchive: WBZipSource?
+        if let zipArchiveID {
+            let matching = frames.filter { $0.archive?.id == zipArchiveID }
+            guard let first = matching.first, let arch = first.archive else { return }
+            resolvedFrame = first
+            resolvedTargets = matching
+            resolvedArchive = arch
+        } else {
+            guard let current = frames.first(where: { $0.id == targetFrameID }) else { return }
+            resolvedFrame = current
+            resolvedTargets = [current]
+            resolvedArchive = nil
+        }
 
         if isProtectedDestination(destURL) {
-            errorMessage = "禁止覆盖已打开的原始文件、源压缩包或旧版项目，请选择新的文件名。"
+            errorMessage = L10n.tr("禁止覆盖已打开的原始文件、源压缩包或旧版项目，请选择新的文件名。")
             return
         }
 
         let generation = workspaceGeneration
-        isBusy = true
-        busyLabel = zipArchive != nil ? "正在批量导出并打包 ZIP…" : "正在导出图像…"
+        let busyToken = beginBusy(label: resolvedArchive != nil ? L10n.tr("正在批量导出并打包 ZIP…") : L10n.tr("正在导出图像…"))
 
         Task.detached(priority: .userInitiated) {
             do {
                 let outputBytes: Data
-                if let zipArchive {
+                if let resolvedArchive {
                     var additions: [ZipAddition] = []
-                    var totalSize = zipArchive.bytes.count
-                    var expandedSize = zipArchive.expandedBytes
-                    for item in targetFrames {
+                    var totalSize = resolvedArchive.bytes.count
+                    var expandedSize = resolvedArchive.expandedBytes
+                    for item in resolvedTargets {
                         // Re-verify Store authorization before each batch item
                         let stillAllowed = await MainActor.run { self.checkCanWorkForAction() }
                         guard stillAllowed else {
-                            throw WBError.invalidData("试用已到期或授权已失效，已停止批量导出。")
+                            throw WBError.invalidData(L10n.tr("试用已到期或授权已失效，已停止批量导出。"))
                         }
                         let (name, bytes) = try WBExporter.encodeSingle(frame: item, options: opts)
                         totalSize += bytes.count
@@ -1801,13 +1940,13 @@ final class AppState: ObservableObject {
                         guard bytes.count <= ZipArchive.maxEntryExpandedBytes,
                               expandedSize <= ZipArchive.maxTotalExpandedBytes,
                               totalSize <= 320 * 1024 * 1024 else {
-                            throw WBError.limitExceeded("压缩包体积过大，请分别导出。")
+                            throw WBError.limitExceeded(L10n.tr("压缩包体积过大，请分别导出。"))
                         }
                         additions.append(ZipAddition(name: name, bytes: bytes))
                     }
-                    outputBytes = try ZipArchive.bundleResults(sourceZip: zipArchive.bytes, additions: additions, importedSource: zipArchive)
+                    outputBytes = try ZipArchive.bundleResults(sourceZip: resolvedArchive.bytes, additions: additions, importedSource: resolvedArchive)
                 } else {
-                    let (_, bytes) = try WBExporter.encodeSingle(frame: frame, options: opts)
+                    let (_, bytes) = try WBExporter.encodeSingle(frame: resolvedFrame, options: opts)
                     outputBytes = bytes
                 }
 
@@ -1815,12 +1954,9 @@ final class AppState: ObservableObject {
                 let allowed = await MainActor.run { self.checkCanWorkForAction() }
                 guard allowed else {
                     await MainActor.run {
-                        defer {
-                            self.isBusy = false
-                            self.busyLabel = ""
-                        }
+                        defer { self.endBusy(token: busyToken) }
                         guard self.workspaceGeneration == generation else { return }
-                        self.errorMessage = "试用已到期或授权已失效，未写入文件；当前工作区已保留。"
+                        self.errorMessage = L10n.tr("试用已到期或授权已失效，未写入文件；当前工作区已保留。")
                     }
                     return
                 }
@@ -1830,21 +1966,15 @@ final class AppState: ObservableObject {
                 try outputBytes.write(to: destURL, options: .atomic)
 
                 await MainActor.run {
-                    defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
-                    }
+                    defer { self.endBusy(token: busyToken) }
                     guard self.workspaceGeneration == generation else { return }
-                    self.showBanner("已导出：\(destURL.lastPathComponent)")
+                    self.showBanner(L10n.fmt("已导出：%@", destURL.lastPathComponent))
                 }
             } catch {
                 await MainActor.run {
-                    defer {
-                        self.isBusy = false
-                        self.busyLabel = ""
-                    }
+                    defer { self.endBusy(token: busyToken) }
                     guard self.workspaceGeneration == generation else { return }
-                    self.errorMessage = "导出失败：\(error.localizedDescription)"
+                    self.errorMessage = L10n.fmt("导出失败：%@", error.localizedDescription)
                 }
             }
         }

@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run VerifyCore (Core + AppState)
         run: |
-          swiftc -parse-as-library -D VERIFY_APP_STATE \
+          swiftc -swift-version 6 -parse-as-library -D VERIFY_APP_STATE \
             -framework AppKit -framework CoreGraphics -framework ImageIO \
             -framework UniformTypeIdentifiers -framework Security -framework StoreKit \
             Sources/Core/*.swift Sources/AppState.swift Tests/VerifyCore.swift \
@@ -21,18 +21,30 @@ jobs:
           /tmp/VerifyCore
       - name: Run VerifyStore (App Store entitlement model)
         run: |
-          swiftc -parse-as-library -D OPENWB_APPSTORE \
+          swiftc -swift-version 6 -parse-as-library -D OPENWB_APPSTORE \
             -framework Foundation -framework Security -framework StoreKit \
-            Sources/StoreAccess.swift Sources/StorePurchases.swift Tests/VerifyStore.swift \
+            Sources/Core/L10n.swift Sources/StoreAccess.swift Sources/StorePurchases.swift Tests/VerifyStore.swift \
             -o /tmp/VerifyStore
           /tmp/VerifyStore
-      - name: Build OpenWB macOS Release (unsigned)
+      - name: Build OpenWB macOS Release (community, unsigned)
         run: |
           xcodebuild \
             -project OpenWB.xcodeproj \
             -scheme OpenWB \
             -configuration Release \
             -destination 'generic/platform=macOS' \
+            OPENWB_CHANNEL=community \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Build OpenWB macOS Release (store, unsigned)
+        run: |
+          xcodebuild \
+            -project OpenWB.xcodeproj \
+            -scheme OpenWB \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            OPENWB_CHANNEL=store \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_ALLOWED=NO \
             build

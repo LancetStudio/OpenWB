@@ -131,10 +131,10 @@ final class WBZipSource: Sendable {
     func bundleLimitMessage(results: Int) -> String? {
         if let message = ZipArchive.bundleLimitMessage(sourceFiles: entryCount, results: results) { return message }
         if skippedForLimits && !needsFullRecount {
-            return "原压缩包中有图像因容量限制未载入，无法保证重新打开全部结果，请单独导出。"
+            return L10n.tr("原压缩包中有图像因容量限制未载入，无法保证重新打开全部结果，请单独导出。")
         }
         if frameCount + results > WBFileLoader.maxWorkspaceFrames {
-            return "原压缩包全部通道和结果图合计超过 \(WBFileLoader.maxWorkspaceFrames) 张，请单独导出。"
+            return L10n.fmt("原压缩包全部通道和结果图合计超过 %lld 张，请单独导出。", WBFileLoader.maxWorkspaceFrames)
         }
         return nil
     }
@@ -1086,26 +1086,129 @@ enum WBDisplayEngine {
         return renderCGImage(width: marker.width, height: marker.height, pixels: marker.rawPixels, screen: screen)
     }
 
+    /// Direct-downsamples a grayscale thumbnail directly from `rawPixels` + `screen` LUT with exact
+    /// rotation/orientation and up to 4x4 stratified box supersampling, avoiding full-resolution allocation.
     static func renderThumbnail(_ frame: WBFrame, maxSide: Int = 96) -> CGImage? {
-        guard let full = renderFrame(frame) else { return nil }
-        let fw = max(1, full.width)
-        let fh = max(1, full.height)
-        let scale = min(Double(maxSide) / Double(fw), Double(maxSide) / Double(fh), 1.0)
+        let w = frame.width
+        let h = frame.height
+        guard w > 0, h > 0, frame.rawPixels.count == w * h else { return nil }
+
+        let deg = normalizeRotation(frame.rotationDegrees)
+        let (fw, fh) = rotatedSize(width: w, height: h, rotationDegrees: deg)
+        guard fw > 0, fh > 0 else { return nil }
+
+        let clampedMax = max(1, maxSide)
+        let scale = min(Double(clampedMax) / Double(fw), Double(clampedMax) / Double(fh), 1.0)
         let tw = max(1, Int((Double(fw) * scale).rounded()))
         let th = max(1, Int((Double(fh) * scale).rounded()))
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(
-            data: nil,
+
+        let lut = grayMap(for: frame, original: false)
+        let screen = screenMap(for: frame, grayMap: lut, original: false)
+        let fillByte = screen[Int(frame.borderFillValue)]
+        let fillD = Double(frame.borderFillValue)
+
+        let stepX = Double(fw) / Double(tw)
+        let stepY = Double(fh) / Double(th)
+        let samplesX = max(1, min(4, Int(ceil(stepX))))
+        let samplesY = max(1, min(4, Int(ceil(stepY))))
+        let sampleCount = samplesX * samplesY
+
+        let turns = exactQuarterTurns(for: deg)
+        let rad = deg * .pi / 180.0
+        let cosA = cos(rad)
+        let sinA = sin(rad)
+        let srcCx = Double(w - 1) * 0.5
+        let srcCy = Double(h - 1) * 0.5
+        let dstCx = Double(fw - 1) * 0.5
+        let dstCy = Double(fh - 1) * 0.5
+        let wm1 = w - 1
+        let hm1 = h - 1
+
+        var bytes = Data(count: tw * th)
+        bytes.withUnsafeMutableBytes { buf in
+            let dst = buf.bindMemory(to: UInt8.self)
+            frame.rawPixels.withUnsafeBufferPointer { srcBuf in
+                screen.withUnsafeBufferPointer { lutBuf in
+                    guard let src = srcBuf.baseAddress, let lutPtr = lutBuf.baseAddress, let dstBase = dst.baseAddress else { return }
+
+                    for ty in 0..<th {
+                        let rowOff = ty * tw
+                        for tx in 0..<tw {
+                            var sum = 0
+                            for syIdx in 0..<samplesY {
+                                let uy = (Double(ty) + (Double(syIdx) + 0.5) / Double(samplesY)) * stepY
+                                for sxIdx in 0..<samplesX {
+                                    let ux = (Double(tx) + (Double(sxIdx) + 0.5) / Double(samplesX)) * stepX
+                                    let byteVal: UInt8
+                                    if let turns {
+                                        let dx = min(fw - 1, max(0, Int(floor(ux))))
+                                        let dy = min(fh - 1, max(0, Int(floor(uy))))
+                                        let srcIdx: Int
+                                        switch turns {
+                                        case 0:
+                                            srcIdx = dy * w + dx
+                                        case 1:
+                                            srcIdx = (h - 1 - dx) * w + dy
+                                        case 2:
+                                            srcIdx = (h - 1 - dy) * w + (w - 1 - dx)
+                                        default:
+                                            srcIdx = dx * w + (w - 1 - dy)
+                                        }
+                                        byteVal = lutPtr[Int(src[srcIdx])]
+                                    } else {
+                                        let fx = (ux - 0.5) - dstCx
+                                        let fy = (uy - 0.5) - dstCy
+                                        let sx = srcCx + fx * cosA + fy * sinA
+                                        let sy = srcCy - fx * sinA + fy * cosA
+                                        let x0 = Int(floor(sx))
+                                        let y0 = Int(floor(sy))
+                                        if x0 >= 0 && x0 < wm1 && y0 >= 0 && y0 < hm1 {
+                                            let ttx = sx - Double(x0)
+                                            let tty = sy - Double(y0)
+                                            let p0 = y0 * w + x0
+                                            let top = Double(src[p0]) + ttx * (Double(src[p0 + 1]) - Double(src[p0]))
+                                            let bot = Double(src[p0 + w]) + ttx * (Double(src[p0 + w + 1]) - Double(src[p0 + w]))
+                                            let v = top + tty * (bot - top)
+                                            byteVal = lutPtr[min(65_535, max(0, Int(v.rounded())))]
+                                        } else if x0 >= -1 && x0 <= wm1 && y0 >= -1 && y0 <= hm1 {
+                                            let ttx = sx - Double(x0)
+                                            let tty = sy - Double(y0)
+                                            let s00 = (x0 >= 0 && y0 >= 0) ? Double(src[y0 * w + x0]) : fillD
+                                            let s10 = (x0 + 1 < w && y0 >= 0) ? Double(src[y0 * w + x0 + 1]) : fillD
+                                            let s01 = (x0 >= 0 && y0 + 1 < h) ? Double(src[(y0 + 1) * w + x0]) : fillD
+                                            let s11 = (x0 + 1 < w && y0 + 1 < h) ? Double(src[(y0 + 1) * w + x0 + 1]) : fillD
+                                            let top = s00 + ttx * (s10 - s00)
+                                            let bot = s01 + ttx * (s11 - s01)
+                                            let v = top + tty * (bot - top)
+                                            byteVal = lutPtr[min(65_535, max(0, Int(v.rounded())))]
+                                        } else {
+                                            byteVal = fillByte
+                                        }
+                                    }
+                                    sum += Int(byteVal)
+                                }
+                            }
+                            dstBase[rowOff + tx] = UInt8((sum + sampleCount / 2) / sampleCount)
+                        }
+                    }
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+        let cs = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2) ?? CGColorSpaceCreateDeviceGray()
+        return CGImage(
             width: tw,
             height: th,
             bitsPerComponent: 8,
-            bytesPerRow: tw * 4,
+            bitsPerPixel: 8,
+            bytesPerRow: tw,
             space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return full }
-        ctx.interpolationQuality = .high
-        ctx.draw(full, in: CGRect(x: 0, y: 0, width: tw, height: th))
-        return ctx.makeImage() ?? full
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 }
 
@@ -1231,9 +1334,9 @@ enum WBFileLoader {
         allowArchive: Bool = true,
         remainingDecodedBytes: Int = maxSharedDecodedBytes
     ) throws -> WBImportResult {
-        guard !bytes.isEmpty else { throw WBError.invalidData("文件为空或无法读取。") }
+        guard !bytes.isEmpty else { throw WBError.invalidData(L10n.tr("文件为空或无法读取。")) }
         guard bytes.count <= maxSingleFileBytes else {
-            throw WBError.limitExceeded("单个文件不能超过 384 MiB。")
+            throw WBError.limitExceeded(L10n.tr("单个文件不能超过 384 MiB。"))
         }
 
         let ext = (fileName as NSString).pathExtension.lowercased()
@@ -1243,7 +1346,7 @@ enum WBFileLoader {
 
         if ext == "zip" && allowArchive {
             guard bytes.count <= remainingDecodedBytes else {
-                throw WBError.limitExceeded("压缩包超出工作区内存上限（512 MiB），请分批打开。")
+                throw WBError.limitExceeded(L10n.tr("压缩包超出工作区内存上限（512 MiB），请分批打开。"))
             }
             let entries = try ZipArchive.unzip(bytes, mode: .general)
             var allFrames: [WBFrame] = []
@@ -1260,11 +1363,11 @@ enum WBFileLoader {
                         remainingDecodedBytes: budget
                     )
                     guard allFrames.count + sub.frames.count <= maxWorkspaceFrames else {
-                        throw WBError.limitExceeded("工作区最多同时容纳 512 张图像。")
+                        throw WBError.limitExceeded(L10n.tr("工作区最多同时容纳 512 张图像。"))
                     }
                     let used = workspaceBytes(sub.frames)
                     guard used <= budget else {
-                        throw WBError.limitExceeded("工作区解码内存预算已满，请分批导入。")
+                        throw WBError.limitExceeded(L10n.tr("工作区解码内存预算已满，请分批导入。"))
                     }
                     budget -= used
                     allFrames.append(contentsOf: sub.frames)
@@ -1275,7 +1378,7 @@ enum WBFileLoader {
                 }
             }
             guard !allFrames.isEmpty else {
-                throw WBError.invalidData(warnings.first ?? "压缩包中没有支持的图像。")
+                throw WBError.invalidData(warnings.first ?? L10n.tr("压缩包中没有支持的图像。"))
             }
             // The complete archive will be present on reimport, including closed tabs.
             let zipSource = WBZipSource(name: cleanLeaf(fileName), bytes: bytes, entries: entries,
@@ -1295,13 +1398,13 @@ enum WBFileLoader {
         } else if ["png", "jpg", "jpeg", "bmp", "webp"].contains(ext) {
             pages = [try RasterCodec.decodeBitmap(bytes)]
         } else {
-            throw WBError.unsupported("暂不支持此文件类型：.\(ext)")
+            throw WBError.unsupported(L10n.fmt("暂不支持此文件类型：.%@", ext))
         }
 
-        guard !pages.isEmpty else { throw WBError.invalidData("没有可显示的图像。") }
+        guard !pages.isEmpty else { throw WBError.invalidData(L10n.tr("没有可显示的图像。")) }
         let decodedBytes = pages.reduce(0) { $0 + $1.pixels.count * 2 }
         guard decodedBytes <= remainingDecodedBytes else {
-            throw WBError.limitExceeded("解码图像超出工作区内存上限（512 MiB），请分批打开。")
+            throw WBError.limitExceeded(L10n.tr("解码图像超出工作区内存上限（512 MiB），请分批打开。"))
         }
 
         let sha = ZlibCodec.sha256Hex(bytes)
@@ -1319,7 +1422,7 @@ enum WBFileLoader {
         let frames = pages.enumerated().map { idx, page in
             let dispName = pages.count == 1
                 ? cleanLeaf(fileName)
-                : "\(stem(fileName)) · \(page.label.isEmpty ? "通道 \(idx + 1)" : page.label).\(ext)"
+                : "\(stem(fileName)) · \(page.label.isEmpty ? L10n.fmt("通道 %lld", idx + 1) : page.label).\(ext)"
             return makeFrame(
                 page: page,
                 displayName: dispName,
@@ -1365,7 +1468,7 @@ enum WBFileLoader {
 enum WBProjectCodec {
     private static func validateSize(_ w: Int, _ h: Int) throws {
         guard (1...65_536).contains(w), (1...65_536).contains(h), w * h <= RasterCodec.maxGrayPixels else {
-            throw WBError.limitExceeded("项目图像尺寸超限。")
+            throw WBError.limitExceeded(L10n.tr("项目图像尺寸超限。"))
         }
     }
 
@@ -1379,7 +1482,7 @@ enum WBProjectCodec {
 
     private static func decodeUInt16Base64(_ b64: String, expectedCount: Int) throws -> [UInt16] {
         guard let data = Data(base64Encoded: b64), data.count == expectedCount * 2 else {
-            throw WBError.invalidData("项目中的像素数据尺寸异常。")
+            throw WBError.invalidData(L10n.tr("项目中的像素数据尺寸异常。"))
         }
         var out = [UInt16](repeating: 0, count: expectedCount)
         data.withUnsafeBytes { buf in
@@ -1401,7 +1504,7 @@ enum WBProjectCodec {
 
     private static func decodeInt16Base64(_ b64: String) throws -> [Int16] {
         guard let data = Data(base64Encoded: b64), data.count == 65_536 * 2 else {
-            throw WBError.invalidData("Marker 灰度校准数据异常。")
+            throw WBError.invalidData(L10n.tr("Marker 灰度校准数据异常。"))
         }
         var out = [Int16](repeating: 0, count: 65_536)
         data.withUnsafeBytes { buf in
@@ -1412,14 +1515,14 @@ enum WBProjectCodec {
             }
         }
         guard out.allSatisfy({ $0 >= -1 && $0 <= 255 }) else {
-            throw WBError.invalidData("Marker 灰度映射异常。")
+            throw WBError.invalidData(L10n.tr("Marker 灰度映射异常。"))
         }
         return out
     }
 
     static func pack(frames: [WBFrame]) throws -> Data {
         guard !frames.isEmpty, frames.count <= WBFileLoader.maxWorkspaceFrames else {
-            throw WBError.limitExceeded("请将项目分成多批保存（最多 512 张图像）。")
+            throw WBError.limitExceeded(L10n.tr("请将项目分成多批保存（最多 512 张图像）。"))
         }
 
         var uniqueContainers: [WBContainerSource] = []
@@ -1431,13 +1534,13 @@ enum WBProjectCodec {
             try validateSize(f.width, f.height)
             guard f.rawPixels.count == f.width * f.height,
                   f.lo >= 0, f.lo < f.hi, f.hi <= 65_535, (-100...100).contains(f.midtone) else {
-                throw WBError.invalidData("项目中的像素数据或显示参数无效。")
+                throw WBError.invalidData(L10n.tr("项目中的像素数据或显示参数无效。"))
             }
             if let c = f.container {
                 guard ExposureCodec.isInstrumentExtension(c.fileExtension),
                       (0..<c.channelCount).contains(f.channelIndex),
                       usedChannels[c.id, default: []].insert(f.channelIndex).inserted else {
-                    throw WBError.invalidData("无法匹配项目中的原始通道。")
+                    throw WBError.invalidData(L10n.tr("无法匹配项目中的原始通道。"))
                 }
                 if containerIDs[c.id] == nil {
                     containerIDs[c.id] = uniqueContainers.count
@@ -1453,17 +1556,17 @@ enum WBProjectCodec {
             if let marker = f.marker {
                 try validateSize(marker.width, marker.height)
                 guard marker.rawPixels.count == marker.width * marker.height,
-                      (0...100).contains(marker.alpha) else { throw WBError.invalidData("项目中的 Marker 数据无效。") }
+                      (0...100).contains(marker.alpha) else { throw WBError.invalidData(L10n.tr("项目中的 Marker 数据无效。")) }
                 decodedTotal += marker.rawPixels.count * 2
                 storedBytes += marker.rawPixels.count * 2
             }
         }
         // Reject before allocating the base64 strings when the payload alone exceeds the file limit.
         guard storedBytes <= WBFileLoader.maxSingleFileBytes / 4 * 3 else {
-            throw WBError.limitExceeded("项目过大，请分批保存。")
+            throw WBError.limitExceeded(L10n.tr("项目过大，请分批保存。"))
         }
         guard decodedTotal <= WBFileLoader.maxSharedDecodedBytes else {
-            throw WBError.limitExceeded("项目重新打开时需要的内存超过 512 MiB，请分批保存。")
+            throw WBError.limitExceeded(L10n.tr("项目重新打开时需要的内存超过 512 MiB，请分批保存。"))
         }
 
         let sourcesArray: [[String: Any]] = uniqueContainers.map { c in
@@ -1478,15 +1581,15 @@ enum WBProjectCodec {
         var needsV4 = false
         for f in frames {
             guard f.lanes.count <= 1024 else {
-                throw WBError.limitExceeded("单张图像的泳道数不能超过 1024。")
+                throw WBError.limitExceeded(L10n.tr("单张图像的泳道数不能超过 1024。"))
             }
             guard WBDisplayEngine.validatedRotatedSize(width: f.width, height: f.height, rotationDegrees: f.rotationDegrees) != nil else {
-                throw WBError.limitExceeded("图像旋转后的尺寸超过上限，无法保存。")
+                throw WBError.limitExceeded(L10n.tr("图像旋转后的尺寸超过上限，无法保存。"))
             }
             let rotDeg = WBDisplayEngine.normalizeRotation(f.rotationDegrees)
             let dispW = Double(f.displayWidth)
             guard f.lanes.allSatisfy({ $0.x >= 0 && $0.x <= $0.end && $0.end <= dispW }) else {
-                throw WBError.invalidData("泳道位置超出图像范围，请调整后再保存。")
+                throw WBError.invalidData(L10n.tr("泳道位置超出图像范围，请调整后再保存。"))
             }
             var dict: [String: Any] = [
                 "name": f.name,
@@ -1518,7 +1621,7 @@ enum WBProjectCodec {
             }
             if let anchor = f.laneAnchor, !anchor.lanes.isEmpty {
                 guard anchor.lanes.count <= 1024 else {
-                    throw WBError.limitExceeded("单张图像的泳道数不能超过 1024。")
+                    throw WBError.limitExceeded(L10n.tr("单张图像的泳道数不能超过 1024。"))
                 }
                 let anchorRot = WBDisplayEngine.normalizeRotation(anchor.rotationDegrees)
                 var anchorDict: [String: Any] = [
@@ -1547,7 +1650,7 @@ enum WBProjectCodec {
                 dict["containerIndex"] = idx
                 if c.fileExtension == "fcz" {
                     guard let path = f.originalArchivePath else {
-                        throw WBError.invalidData("项目缺少 FCZ 原始曝光图路径。")
+                        throw WBError.invalidData(L10n.tr("项目缺少 FCZ 原始曝光图路径。"))
                     }
                     dict["fczPath"] = path
                     dict["fczGraySHA256"] = ZlibCodec.sha256Hex(f.rawPixels)
@@ -1563,7 +1666,7 @@ enum WBProjectCodec {
                 guard m.scale.isFinite, m.scale >= 1e-8, m.scale <= 1e7,
                       abs(m.x) <= 1e7, abs(m.y) <= 1e7
                 else {
-                    throw WBError.invalidData("请先重置 Marker 位置。")
+                    throw WBError.invalidData(L10n.tr("请先重置 Marker 位置。"))
                 }
                 var md: [String: Any] = [
                     "name": m.name,
@@ -1608,7 +1711,7 @@ enum WBProjectCodec {
         ]
         let data = try JSONSerialization.data(withJSONObject: root)
         guard data.count <= WBFileLoader.maxSingleFileBytes else {
-            throw WBError.limitExceeded("项目过大，请分批保存。")
+            throw WBError.limitExceeded(L10n.tr("项目过大，请分批保存。"))
         }
         return data
     }
@@ -1621,7 +1724,7 @@ enum WBProjectCodec {
               let rawFrames = root["frames"] as? [[String: Any]],
               !rawFrames.isEmpty, rawFrames.count <= WBFileLoader.maxWorkspaceFrames
         else {
-            throw WBError.invalidData("无法识别此项目版本或项目文件已损坏。")
+            throw WBError.invalidData(L10n.tr("无法识别此项目版本或项目文件已损坏。"))
         }
 
         let exposureDicts = version == 3
@@ -1629,7 +1732,7 @@ enum WBProjectCodec {
             : rawFrames
         let skippedSimulations = rawFrames.count - exposureDicts.count
         guard !exposureDicts.isEmpty else {
-            throw WBError.invalidData("这是旧版绘图项目，没有可读取的曝光图。")
+            throw WBError.invalidData(L10n.tr("这是旧版绘图项目，没有可读取的曝光图。"))
         }
 
         // Restore embedded instrument sources (v2+)
@@ -1642,7 +1745,7 @@ enum WBProjectCodec {
         var usedBudget = 0
         if version >= 2, let rawSources = root["sources"] as? [[String: Any]] {
             guard rawSources.count <= WBFileLoader.maxWorkspaceFrames else {
-                throw WBError.limitExceeded("项目中的源文件数量过多。")
+                throw WBError.limitExceeded(L10n.tr("项目中的源文件数量过多。"))
             }
             let legacySources = Set(exposureDicts.compactMap { frame -> Int? in
                 guard frame["fczPath"] == nil && frame["fczGraySHA256"] == nil else { return nil }
@@ -1654,10 +1757,10 @@ enum WBProjectCodec {
                       let b64 = src["content"] as? String,
                       let data = Data(base64Encoded: b64)
                 else {
-                    throw WBError.invalidData("无法读取项目中的仪器源文件。")
+                    throw WBError.invalidData(L10n.tr("无法读取项目中的仪器源文件。"))
                 }
                 guard ZlibCodec.sha256Hex(data).lowercased() == hash.lowercased() else {
-                    throw WBError.verificationFailed("项目中的源文件校验失败，请使用原始文件。")
+                    throw WBError.verificationFailed(L10n.tr("项目中的源文件校验失败，请使用原始文件。"))
                 }
                 var sourceLeaf = WBFileLoader.cleanLeaf(name)
                 let ext = (sourceLeaf as NSString).pathExtension.lowercased()
@@ -1691,7 +1794,7 @@ enum WBProjectCodec {
                 let decodedBytes = pages.reduce(0) { $0 + $1.pixels.count * 2 }
                 usedBudget += decodedBytes
                 guard usedBudget <= remainingDecodedBytes else {
-                    throw WBError.limitExceeded("项目的图像数据过大。")
+                    throw WBError.limitExceeded(L10n.tr("项目的图像数据过大。"))
                 }
                 let container = WBContainerSource(
                     name: sourceLeaf,
@@ -1708,11 +1811,11 @@ enum WBProjectCodec {
         func num(_ dict: [String: Any], _ key: String, _ lo: Double, _ hi: Double) throws -> Double {
             guard let raw = dict[key] as? NSNumber,
                   CFGetTypeID(raw) != CFBooleanGetTypeID() else {
-                throw WBError.invalidData("项目中的参数 \(key) 无效。")
+                throw WBError.invalidData(L10n.fmt("项目中的参数 %@ 无效。", key))
             }
             let n = raw.doubleValue
             guard n.isFinite, n >= lo, n <= hi else {
-                throw WBError.invalidData("项目中的参数 \(key) 无效。")
+                throw WBError.invalidData(L10n.fmt("项目中的参数 %@ 无效。", key))
             }
             return n
         }
@@ -1720,7 +1823,7 @@ enum WBProjectCodec {
         func intNum(_ dict: [String: Any], _ key: String, _ lo: Int, _ hi: Int) throws -> Int {
             let n = try num(dict, key, Double(lo), Double(hi))
             guard n.rounded() == n else {
-                throw WBError.invalidData("项目中的整数参数 \(key) 无效。")
+                throw WBError.invalidData(L10n.fmt("项目中的整数参数 %@ 无效。", key))
             }
             return Int(n)
         }
@@ -1741,7 +1844,7 @@ enum WBProjectCodec {
             let w = try intNum(d, "w", 1, 65_536)
             let h = try intNum(d, "h", 1, 65_536)
             try validateSize(w, h)
-            let bits = try intNum(d, "bits", 1, 64)
+            let bits = try intNum(d, "bits", 1, 16)
             let name = (d["name"] as? String) ?? "Blot"
             let sourceName = (d["source"] as? String) ?? name
             let derived = (d["derived"] as? Bool) ?? false
@@ -1753,7 +1856,7 @@ enum WBProjectCodec {
             var sourceHash: String? = nil
             if let rawHash = d["sourceHash"], !(rawHash is NSNull) {
                 guard let hashStr = rawHash as? String, !hashStr.isEmpty else {
-                    throw WBError.verificationFailed("项目中的仪器来源校验值格式无效。")
+                    throw WBError.verificationFailed(L10n.tr("项目中的仪器来源校验值格式无效。"))
                 }
                 sourceHash = hashStr
             }
@@ -1765,21 +1868,21 @@ enum WBProjectCodec {
                       !restoredContainers[cIdx].usedChannels.contains(channel),
                       channel >= 0, channel < restoredContainers[cIdx].pages.count
                 else {
-                    throw WBError.invalidData("无法匹配项目中的原始通道。")
+                    throw WBError.invalidData(L10n.tr("无法匹配项目中的原始通道。"))
                 }
                 let matched = restoredContainers[cIdx].pages[channel]
                 let source = restoredContainers[cIdx].container
                 if source.channelCount > 1, !hasExplicitChannel {
-                    throw WBError.invalidData("多通道仪器项目缺少有效的通道序号。")
+                    throw WBError.invalidData(L10n.tr("多通道仪器项目缺少有效的通道序号。"))
                 }
                 guard let expectedHash = sourceHash, expectedHash.lowercased() == source.sha256 else {
-                    throw WBError.verificationFailed("项目中的仪器来源与当前曝光图不一致。")
+                    throw WBError.verificationFailed(L10n.tr("项目中的仪器来源与当前曝光图不一致。"))
                 }
                 if source.fileExtension == "fcz" {
                     if d["fczPath"] != nil || d["fczGraySHA256"] != nil {
                         guard let path = d["fczPath"] as? String, path == matched.originalArchivePath,
                               let hash = d["fczGraySHA256"] as? String, hash == ZlibCodec.sha256Hex(matched.pixels) else {
-                            throw WBError.verificationFailed("FCZ 曝光图路径或像素校验失败，已停止载入以防泳道错配。")
+                            throw WBError.verificationFailed(L10n.tr("FCZ 曝光图路径或像素校验失败，已停止载入以防泳道错配。"))
                         }
                     } else if matched.legacyCalibrationChanged {
                         calibrationChanged = true
@@ -1787,11 +1890,11 @@ enum WBProjectCodec {
                 } else if let rawChanHash = d["channelGraySHA256"], !(rawChanHash is NSNull) {
                     guard let chanHash = rawChanHash as? String,
                           chanHash.lowercased() == ZlibCodec.sha256Hex(matched.pixels) else {
-                        throw WBError.verificationFailed("仪器通道像素校验失败，已停止载入以防通道错配。")
+                        throw WBError.verificationFailed(L10n.tr("仪器通道像素校验失败，已停止载入以防通道错配。"))
                     }
                 }
                 guard matched.width == w, matched.height == h, matched.bits == bits else {
-                    throw WBError.invalidData("项目与原始图像的尺寸或位深不一致。")
+                    throw WBError.invalidData(L10n.tr("项目与原始图像的尺寸或位深不一致。"))
                 }
                 restoredContainers[cIdx].usedChannels.insert(channel)
                 page = matched
@@ -1800,18 +1903,18 @@ enum WBProjectCodec {
                 sourceHash = container?.sha256
             } else {
                 guard let grayB64 = d["gray"] as? String else {
-                    throw WBError.invalidData("项目缺少图像像素数据。")
+                    throw WBError.invalidData(L10n.tr("项目缺少图像像素数据。"))
                 }
                 let pixels = try decodeUInt16Base64(grayB64, expectedCount: w * h)
                 usedBudget += pixels.count * 2
                 guard usedBudget <= remainingDecodedBytes else {
-                    throw WBError.limitExceeded("项目图像总内存超限。")
+                    throw WBError.limitExceeded(L10n.tr("项目图像总内存超限。"))
                 }
                 var verifiedGrayHash = false
                 if let rawGrayHash = d["graySHA256"], !(rawGrayHash is NSNull) {
                     guard let grayHash = rawGrayHash as? String,
                           grayHash.lowercased() == ZlibCodec.sha256Hex(pixels) else {
-                        throw WBError.verificationFailed("项目内嵌图像像素校验失败，文件可能已损坏或被修改。")
+                        throw WBError.verificationFailed(L10n.tr("项目内嵌图像像素校验失败，文件可能已损坏或被修改。"))
                     }
                     verifiedGrayHash = true
                 }
@@ -1820,8 +1923,8 @@ enum WBProjectCodec {
                 // Bit depth alone cannot prove unmodified original grayscale.
                 page.isNativeGray16 = bits == 16 && !derived && verifiedGrayHash && (d["nativeGray16"] as? Bool) == true
                 if let initial = d["initial"] as? [String: Any] {
-                    let ilo = Int(try num(initial, "lo", 0, 65_534))
-                    let ihi = Int(try num(initial, "hi", Double(ilo + 1), 65_535))
+                    let ilo = try intNum(initial, "lo", 0, 65_534)
+                    let ihi = try intNum(initial, "hi", ilo + 1, 65_535)
                     page.windowRange = (ilo, ihi)
                     page.displayInverted = (initial["inv"] as? Bool) ?? false
                 }
@@ -1850,13 +1953,13 @@ enum WBProjectCodec {
                 frame.rotationDegrees = WBDisplayEngine.normalizeRotation(Double(rawTurns) * 90.0 + rawFine)
             }
             guard WBDisplayEngine.validatedRotatedSize(width: w, height: h, rotationDegrees: frame.rotationDegrees) != nil else {
-                throw WBError.limitExceeded("项目中的图像旋转后尺寸超过上限。")
+                throw WBError.limitExceeded(L10n.tr("项目中的图像旋转后尺寸超过上限。"))
             }
 
             let dispW = Double(frame.displayWidth)
             var lanesHadExplicitIDs = false
             if let rawLanes = d["lanes"] as? [[String: Any]] {
-                guard rawLanes.count <= 1024 else { throw WBError.invalidData("项目中的泳道数超过 1024。") }
+                guard rawLanes.count <= 1024 else { throw WBError.invalidData(L10n.tr("项目中的泳道数超过 1024。")) }
                 var seenLaneIDs = Set<UUID>()
                 frame.lanes = try rawLanes.map { l in
                     let lx = try num(l, "x", 0, dispW)
@@ -1865,7 +1968,7 @@ enum WBProjectCodec {
                     if let parsedID {
                         lanesHadExplicitIDs = true
                         guard seenLaneIDs.insert(parsedID).inserted else {
-                            throw WBError.invalidData("项目中包含重复的泳道 ID。")
+                            throw WBError.invalidData(L10n.tr("项目中包含重复的泳道 ID。"))
                         }
                     }
                     return WBLane(
@@ -1883,7 +1986,7 @@ enum WBProjectCodec {
                 let anchorRot = anchorDict["rotDeg"] != nil
                     ? WBDisplayEngine.normalizeRotation(try num(anchorDict, "rotDeg", -360, 360))
                     : 0.0
-                guard anchorLanes.count <= 1024 else { throw WBError.invalidData("项目中的泳道数超过 1024。") }
+                guard anchorLanes.count <= 1024 else { throw WBError.invalidData(L10n.tr("项目中的泳道数超过 1024。")) }
                 var anchorHadExplicitIDs = false
                 var seenAnchorIDs = Set<UUID>()
                 var parsed = try anchorLanes.map { l in
@@ -1893,7 +1996,7 @@ enum WBProjectCodec {
                     if let parsedID {
                         anchorHadExplicitIDs = true
                         guard seenAnchorIDs.insert(parsedID).inserted else {
-                            throw WBError.invalidData("项目中包含重复的泳道锚点 ID。")
+                            throw WBError.invalidData(L10n.tr("项目中包含重复的泳道锚点 ID。"))
                         }
                     }
                     return WBLane(
@@ -1962,28 +2065,28 @@ enum WBProjectCodec {
             }
 
             if let md = d["marker"] as? [String: Any] {
-                let mw = Int(try num(md, "w", 1, 65_536))
-                let mh = Int(try num(md, "h", 1, 65_536))
+                let mw = try intNum(md, "w", 1, 65_536)
+                let mh = try intNum(md, "h", 1, 65_536)
                 try validateSize(mw, mh)
                 guard let mGray = md["gray"] as? String else {
-                    throw WBError.invalidData("项目中的 Marker 数据无效。")
+                    throw WBError.invalidData(L10n.tr("项目中的 Marker 数据无效。"))
                 }
                 let mPixels = try decodeUInt16Base64(mGray, expectedCount: mw * mh)
                 usedBudget += mPixels.count * 2
                 guard usedBudget <= remainingDecodedBytes else {
-                    throw WBError.limitExceeded("项目图像总内存超限。")
+                    throw WBError.limitExceeded(L10n.tr("项目图像总内存超限。"))
                 }
-                let mBits = Int(try num(md, "bits", 1, 64))
-                let mLo = Int(try num(md, "lo", 0, 65_534))
-                let mHi = Int(try num(md, "hi", Double(mLo + 1), 65_535))
+                let mBits = try intNum(md, "bits", 1, 16)
+                let mLo = try intNum(md, "lo", 0, 65_534)
+                let mHi = try intNum(md, "hi", mLo + 1, 65_535)
                 let mInv = (md["inv"] as? Bool) ?? false
-                let mBg = Int(try num(md, "bg", -100, 100))
+                let mBg = try intNum(md, "bg", -100, 100)
                 var mCal: WBDisplayCalibration?
                 if let calDict = md["calibration"] as? [String: Any],
                    let initDict = md["initial"] as? [String: Any] {
-                    let ilo = Int(try num(initDict, "lo", 0, 65_534))
-                    let ihi = Int(try num(initDict, "hi", Double(ilo + 1), 65_535))
-                    let ibg = Int(try num(initDict, "bg", -100, 100))
+                    let ilo = try intNum(initDict, "lo", 0, 65_534)
+                    let ihi = try intNum(initDict, "hi", ilo + 1, 65_535)
+                    let ibg = try intNum(initDict, "bg", -100, 100)
                     let gamma = try num(calDict, "gamma", 0.01, 100)
                     let round = (calDict["round"] as? Bool) ?? false
                     let rounding = try (calDict["rounding"] as? String).map { try decodeInt16Base64($0) }
@@ -2021,13 +2124,23 @@ enum WBProjectCodec {
         var warnings: [String] = []
         let mustSaveAsNew = skippedEdits > 0 || skippedSimulations > 0 || calibrationChanged
         if calibrationChanged {
-            warnings.append("旧项目的 FCZ 显示参数与当前索引不同。已保留原始像素和标注，请核对图像明暗后另存为新项目。")
+            warnings.append(L10n.tr("旧项目的 FCZ 显示参数与当前索引不同。已保留原始像素和标注，请核对图像明暗后另存为新项目。"))
         }
-        if skippedEdits > 0 || skippedSimulations > 0 {
-            var parts: [String] = []
-            if skippedEdits > 0 { parts.append("跳过 \(skippedEdits) 个旧版局部笔刷图层") }
-            if skippedSimulations > 0 { parts.append("跳过 \(skippedSimulations) 张旧版绘图") }
-            warnings.append("已载入原始曝光数据，\(parts.joined(separator: "，"))。当前版本仅保留全局无损显示调整，请另存为新项目以免覆盖旧文件。")
+        if skippedEdits > 0 && skippedSimulations > 0 {
+            warnings.append(L10n.fmt(
+                "已载入原始曝光数据，跳过 %lld 个旧版局部笔刷图层，跳过 %lld 张旧版绘图。当前版本仅保留全局无损显示调整，请另存为新项目以免覆盖旧文件。",
+                skippedEdits, skippedSimulations
+            ))
+        } else if skippedEdits > 0 {
+            warnings.append(L10n.fmt(
+                "已载入原始曝光数据，跳过 %lld 个旧版局部笔刷图层。当前版本仅保留全局无损显示调整，请另存为新项目以免覆盖旧文件。",
+                skippedEdits
+            ))
+        } else if skippedSimulations > 0 {
+            warnings.append(L10n.fmt(
+                "已载入原始曝光数据，跳过 %lld 张旧版绘图。当前版本仅保留全局无损显示调整，请另存为新项目以免覆盖旧文件。",
+                skippedSimulations
+            ))
         }
 
         return WBImportResult(
@@ -2051,6 +2164,17 @@ enum WBExportFormat: String, CaseIterable, Identifiable, Sendable {
     case derivedFCZ = "FCZ 显示副本"
 
     var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .png: return L10n.tr("PNG")
+        case .tiff8: return L10n.tr("8 位 TIFF")
+        case .tiff16: return L10n.tr("16 位 TIFF")
+        case .rawTIFF16: return L10n.tr("原始灰度 16 位 TIFF")
+        case .derivedSCN: return L10n.tr("转为单通道 SCN")
+        case .derivedFCZ: return L10n.tr("FCZ 显示副本")
+        }
+    }
 
     var fileExtension: String {
         switch self {
@@ -2077,7 +2201,7 @@ enum WBExporter {
         let ext = (frame.sourceName as NSString).pathExtension.lowercased()
         let isTIFF = (ext == "tif" || ext == "tiff")
         let outExt = isTIFF ? "tif" : "png"
-        return ("\(WBFileLoader.stem(frame.name))_显示副本.\(outExt)", isTIFF)
+        return (L10n.fmt("%@_显示副本.%@", WBFileLoader.stem(frame.name), outExt), isTIFF)
     }
 
     static func derivedFileName(stemName: String, ext: String) -> String {
@@ -2104,7 +2228,7 @@ enum WBExporter {
         let direct = !frame.displayInverted && frame.midtone == 0 && !hasNonLinearGamma && identityWindow
 
         guard WBDisplayEngine.validatedRotatedSize(width: frame.width, height: frame.height, rotationDegrees: frame.rotationDegrees) != nil else {
-            throw WBError.limitExceeded("图像旋转后的尺寸超过导出上限，请调整旋转角度后再保存副本。")
+            throw WBError.limitExceeded(L10n.tr("图像旋转后的尺寸超过导出上限，请调整旋转角度后再保存副本。"))
         }
         let rotated = WBDisplayEngine.rotatedRawPixels(
             width: frame.width,
@@ -2137,15 +2261,15 @@ enum WBExporter {
         let page = isTIFF ? try RasterCodec.decodeTIFF(bytes)[0] : try RasterCodec.decodePNG(bytes)
         guard page.width == outW, page.height == outH, page.bits == bits,
               page.windowRange?.lo == 0, page.windowRange?.hi == 65_535 else {
-            throw WBError.verificationFailed("保存前图像尺寸或显示范围校验失败。")
+            throw WBError.verificationFailed(L10n.tr("保存前图像尺寸或显示范围校验失败。"))
         }
         if bits == 16 {
-            guard page.pixels == pixels else { throw WBError.verificationFailed("保存前 16 位像素校验失败。") }
+            guard page.pixels == pixels else { throw WBError.verificationFailed(L10n.tr("保存前 16 位像素校验失败。")) }
         } else {
             for i in 0..<pixels.count {
                 let expected = UInt16(((Int(pixels[i]) + 128) / 257) * 257)
                 if page.pixels[i] != expected {
-                    throw WBError.verificationFailed("保存前 8 位像素校验失败。")
+                    throw WBError.verificationFailed(L10n.tr("保存前 8 位像素校验失败。"))
                 }
             }
         }
@@ -2162,10 +2286,10 @@ enum WBExporter {
                 bits: 16,
                 markDerived: !frame.isUnmodifiedSensorSource
             )
-            return ("\(WBFileLoader.stem(frame.name))_灰度.tif", data)
+            return (L10n.fmt("%@_灰度.tif", WBFileLoader.stem(frame.name)), data)
         case .derivedSCN:
             guard WBDisplayEngine.validatedRotatedSize(width: frame.width, height: frame.height, rotationDegrees: frame.rotationDegrees) != nil else {
-                throw WBError.limitExceeded("图像旋转后的尺寸超过 SCN 导出上限，请调整旋转角度后再导出。")
+                throw WBError.limitExceeded(L10n.tr("图像旋转后的尺寸超过 SCN 导出上限，请调整旋转角度后再导出。"))
             }
             let rotated = WBDisplayEngine.rotatedRawPixels(
                 width: frame.width,
@@ -2208,7 +2332,7 @@ enum WBExporter {
             let base = frame.container?.name ?? frame.name
             return (derivedFileName(stemName: base, ext: "fcz"), data)
         case .png, .tiff8, .tiff16:
-            let suffix = options.isMerge ? "_合并" : "_显示"
+            let suffix = options.isMerge ? L10n.tr("_合并") : L10n.tr("_显示")
             let data = try renderRasterExport(frame: frame, options: options)
             return ("\(WBFileLoader.stem(frame.name))\(suffix).\(options.format.fileExtension)", data)
         }
@@ -2221,7 +2345,7 @@ enum WBExporter {
         let hasOverlay = wantMarker || wantBoxes || wantLabels
 
         guard let dispSize = WBDisplayEngine.validatedRotatedSize(width: frame.width, height: frame.height, rotationDegrees: frame.rotationDegrees) else {
-            throw WBError.limitExceeded("图像旋转后的尺寸超过导出上限，请调整旋转角度后再导出。")
+            throw WBError.limitExceeded(L10n.tr("图像旋转后的尺寸超过导出上限，请调整旋转角度后再导出。"))
         }
         let dispW = dispSize.width
         let dispH = dispSize.height
@@ -2231,7 +2355,7 @@ enum WBExporter {
         let outW = dispW
         let outH = dispH + footerH
         guard outH <= 65_536, outW * outH <= RasterCodec.maxGrayPixels else {
-            throw WBError.limitExceeded("添加标注后的图像尺寸过大，请减少标注或单独导出图像。")
+            throw WBError.limitExceeded(L10n.tr("添加标注后的图像尺寸过大，请减少标注或单独导出图像。"))
         }
 
         let lut = WBDisplayEngine.grayMap(for: frame)
@@ -2275,7 +2399,7 @@ enum WBExporter {
                     includeLabels: wantLabels,
                     monochrome: true
                 ) else {
-                    throw WBError.invalidData("无法渲染合并图层的标注画布，导出已取消。")
+                    throw WBError.invalidData(L10n.tr("无法渲染合并图层的标注画布，导出已取消。"))
                 }
                 for i in 0..<(outW * outH) {
                     let a = Int(overlayRGBA[i * 4 + 3])
@@ -2297,7 +2421,7 @@ enum WBExporter {
         // Avoid a full RGBA allocation for large grayscale frames that exceed the color decoder limit.
         if outW * outH > RasterCodec.maxPixels {
             guard !hasOverlay else {
-                throw WBError.limitExceeded("合并图超过彩色 PNG 尺寸上限，请选用 TIFF。")
+                throw WBError.limitExceeded(L10n.tr("合并图超过彩色 PNG 尺寸上限，请选用 TIFF。"))
             }
             let rotated = WBDisplayEngine.rotatedRawPixels(
                 width: frame.width,
@@ -2318,7 +2442,7 @@ enum WBExporter {
             rotationDegrees: frame.rotationDegrees,
             borderFill: frame.borderFillValue
         ) else {
-            throw WBError.invalidData("无法渲染导出图像。")
+            throw WBError.invalidData(L10n.tr("无法渲染导出图像。"))
         }
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(
@@ -2330,7 +2454,7 @@ enum WBExporter {
             space: cs,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            throw WBError.invalidData("无法分配导出画布。")
+            throw WBError.invalidData(L10n.tr("无法分配导出画布。"))
         }
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
@@ -2352,13 +2476,13 @@ enum WBExporter {
             )
         }
 
-        guard let composed = ctx.makeImage() else { throw WBError.invalidData("生成合并 PNG 失败。") }
+        guard let composed = ctx.makeImage() else { throw WBError.invalidData(L10n.tr("生成合并 PNG 失败。")) }
         let rawPNG = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(rawPNG, UTType.png.identifier as CFString, 1, nil) else {
-            throw WBError.invalidData("无法初始化 PNG 编码器。")
+            throw WBError.invalidData(L10n.tr("无法初始化 PNG 编码器。"))
         }
         CGImageDestinationAddImage(dest, composed, nil)
-        guard CGImageDestinationFinalize(dest) else { throw WBError.invalidData("PNG 编码失败。") }
+        guard CGImageDestinationFinalize(dest) else { throw WBError.invalidData(L10n.tr("PNG 编码失败。")) }
         return try RasterCodec.markExportPNG(rawPNG as Data)
     }
 

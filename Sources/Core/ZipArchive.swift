@@ -30,10 +30,10 @@ enum ZipArchive {
 
     static func bundleLimitMessage(sourceFiles: Int, results: Int) -> String? {
         if results > maxAdditions {
-            return "每次最多打包 \(maxAdditions) 张结果图，请减少图像数量或单独导出。"
+            return L10n.fmt("每次最多打包 %lld 张结果图，请减少图像数量或单独导出。", maxAdditions)
         }
         if sourceFiles + results > maxReadFiles {
-            return "原图和结果图合计超过 \(maxReadFiles) 个文件，打包后无法重新打开，请单独导出。"
+            return L10n.fmt("原图和结果图合计超过 %lld 个文件，打包后无法重新打开，请单独导出。", maxReadFiles)
         }
         return nil
     }
@@ -50,7 +50,7 @@ enum ZipArchive {
         if !utf8Flag, let gb = String(data: raw, encoding: gb18030Encoding) {
             return gb
         }
-        throw WBError.invalidData("无法可靠识别 ZIP 文件名，请先在访达中解压。")
+        throw WBError.invalidData(L10n.tr("无法可靠识别 ZIP 文件名，请先在访达中解压。"))
     }
 
     private static func sourcePath(_ name: String) -> String {
@@ -63,22 +63,22 @@ enum ZipArchive {
     /// while refusing drive prefixes, control chars, traversal, and trailing dots/spaces.
     static func normalizedPathKey(_ rawName: String, allowSourceForm: Bool = false) throws -> String {
         guard !rawName.isEmpty, rawName.count <= 4096 else {
-            throw WBError.invalidData("ZIP 中含有不安全的文件路径或链接，已停止处理。")
+            throw WBError.invalidData(L10n.tr("ZIP 中含有不安全的文件路径或链接，已停止处理。"))
         }
         let path = (allowSourceForm ? sourcePath(rawName) : rawName).precomposedStringWithCanonicalMapping.uppercased()
         for scalar in path.unicodeScalars {
             let v = scalar.value
             if v <= 0x1F || v == 0x7F || scalar == ":" || scalar == "\\" {
-                throw WBError.invalidData("ZIP 中含有不安全的文件路径或链接，已停止处理。")
+                throw WBError.invalidData(L10n.tr("ZIP 中含有不安全的文件路径或链接，已停止处理。"))
             }
         }
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count <= 128 else {
-            throw WBError.invalidData("ZIP 目录层级过深，已停止处理。")
+            throw WBError.invalidData(L10n.tr("ZIP 目录层级过深，已停止处理。"))
         }
         for comp in components {
             if comp.isEmpty || comp == "." || comp == ".." || comp.hasSuffix(" ") || comp.hasSuffix(".") {
-                throw WBError.invalidData("ZIP 中含有不安全的文件路径或链接，已停止处理。")
+                throw WBError.invalidData(L10n.tr("ZIP 中含有不安全的文件路径或链接，已停止处理。"))
             }
         }
         return path
@@ -125,20 +125,20 @@ enum ZipArchive {
     ) throws {
         var p = extraStart
         while p < extraEnd {
-            guard p + 4 <= extraEnd else { throw WBError.invalidData("ZIP 扩展字段不完整。") }
+            guard p + 4 <= extraEnd else { throw WBError.invalidData(L10n.tr("ZIP 扩展字段不完整。")) }
             let tag = bytes.readUInt16LE(at: p)
             let len = Int(bytes.readUInt16LE(at: p + 2))
             p += 4
-            guard p + len <= extraEnd else { throw WBError.invalidData("ZIP 扩展字段长度异常。") }
+            guard p + len <= extraEnd else { throw WBError.invalidData(L10n.tr("ZIP 扩展字段长度异常。")) }
             if tag == 0x0001 || tag == 0x9901 {
-                throw WBError.unsupported("暂不支持分卷、加密或 ZIP64 文件，请先在访达中解压。")
+                throw WBError.unsupported(L10n.tr("暂不支持分卷、加密或 ZIP64 文件，请先在访达中解压。"))
             }
             if tag == 0x7075 {
                 guard len >= 6, len <= 4101,
                       bytes[p] == 1,
                       bytes.readUInt32LE(at: p + 1) == ZlibCodec.crc32(rawName)
                 else {
-                    throw WBError.invalidData("ZIP Unicode 路径字段校验失败。")
+                    throw WBError.invalidData(L10n.tr("ZIP Unicode 路径字段校验失败。"))
                 }
                 let uData = bytes.subdata(in: (p + 5)..<(p + len))
                 let uName = try decodeName(uData, utf8Flag: true)
@@ -149,11 +149,11 @@ enum ZipArchive {
     }
 
     static func unzip(_ bytes: Data, mode: ZipReadMode = .general) throws -> [ZipEntry] {
-        guard !bytes.isEmpty else { throw WBError.invalidData("文件为空或无法读取。") }
+        guard !bytes.isEmpty else { throw WBError.invalidData(L10n.tr("文件为空或无法读取。")) }
         guard bytes.count <= maxArchiveBytes else {
-            throw WBError.limitExceeded("ZIP 文件超过 384 MiB，请分批导入。")
+            throw WBError.limitExceeded(L10n.tr("ZIP 文件超过 384 MiB，请分批导入。"))
         }
-        guard bytes.count >= 22 else { throw WBError.invalidData("ZIP 目录或数据不完整，无法读取。") }
+        guard bytes.count >= 22 else { throw WBError.invalidData(L10n.tr("ZIP 目录或数据不完整，无法读取。")) }
 
         var eocd = bytes.count - 22
         let minEocd = max(0, eocd - 65_535)
@@ -164,7 +164,7 @@ enum ZipArchive {
             }
             eocd -= 1
         }
-        guard eocd >= minEocd else { throw WBError.invalidData("ZIP 目录或数据不完整，无法读取。") }
+        guard eocd >= minEocd else { throw WBError.invalidData(L10n.tr("ZIP 目录或数据不完整，无法读取。")) }
 
         let count = Int(bytes.readUInt16LE(at: eocd + 10))
         let centralSize = Int(bytes.readUInt32LE(at: eocd + 12))
@@ -175,13 +175,13 @@ enum ZipArchive {
             centralOffset == Int(UInt32.max) ||
             centralSize == Int(UInt32.max) ||
             (eocd >= 20 && bytes.readUInt32LE(at: eocd - 20) == 0x0706_4B50) {
-            throw WBError.unsupported("暂不支持分卷或 ZIP64，请先在访达中解压。")
+            throw WBError.unsupported(L10n.tr("暂不支持分卷或 ZIP64，请先在访达中解压。"))
         }
         guard count <= maxEntries else {
-            throw WBError.limitExceeded("ZIP 条目过多，请先在访达中解压。")
+            throw WBError.limitExceeded(L10n.tr("ZIP 条目过多，请先在访达中解压。"))
         }
         guard centralOffset >= 0, centralOffset + centralSize == eocd else {
-            throw WBError.invalidData("ZIP 中央目录偏移无效。")
+            throw WBError.invalidData(L10n.tr("ZIP 中央目录偏移无效。"))
         }
 
         struct Pending {
@@ -205,7 +205,7 @@ enum ZipArchive {
                   bytes.readUInt32LE(at: at) == 0x0201_4B50,
                   bytes.readUInt16LE(at: at + 34) == 0
             else {
-                throw WBError.invalidData("ZIP 目录记录损坏。")
+                throw WBError.invalidData(L10n.tr("ZIP 目录记录损坏。"))
             }
             let flags = bytes.readUInt16LE(at: at + 8)
             let method = bytes.readUInt16LE(at: at + 10)
@@ -222,13 +222,13 @@ enum ZipArchive {
             let extraEnd = nameEnd + extraLen
             cursor = extraEnd + commentLen
             guard cursor <= eocd, nameLen > 0, nameLen <= 4096 else {
-                throw WBError.invalidData("ZIP 目录记录长度异常。")
+                throw WBError.invalidData(L10n.tr("ZIP 目录记录长度异常。"))
             }
 
             // Reject symlinks and special Unix file modes
             let modeBits = extAttr >> 28
             if (modeBits != 0 && modeBits != 4 && modeBits != 8) || (extAttr & 0x400) != 0 {
-                throw WBError.invalidData("ZIP 包含符号链接或非常规文件，已停止读取。")
+                throw WBError.invalidData(L10n.tr("ZIP 包含符号链接或非常规文件，已停止读取。"))
             }
 
             let rawName = bytes.subdata(in: (at + 46)..<nameEnd)
@@ -240,10 +240,10 @@ enum ZipArchive {
                 continue
             }
             if (flags & 0x0041) != 0 {
-                throw WBError.unsupported("ZIP 中包含加密文件，请先解密。")
+                throw WBError.unsupported(L10n.tr("ZIP 中包含加密文件，请先解密。"))
             }
             guard method == 0 || method == 8 else {
-                throw WBError.unsupported("ZIP 使用了不支持的压缩方式，请先在访达中解压。")
+                throw WBError.unsupported(L10n.tr("ZIP 使用了不支持的压缩方式，请先在访达中解压。"))
             }
             guard local >= 0, local + 30 <= centralOffset,
                   bytes.readUInt32LE(at: local) == 0x0403_4B50,
@@ -251,7 +251,7 @@ enum ZipArchive {
                   bytes.readUInt16LE(at: local + 8) == method,
                   Int(bytes.readUInt16LE(at: local + 26)) == nameLen
             else {
-                throw WBError.invalidData("ZIP 本地文件头与目录不一致。")
+                throw WBError.invalidData(L10n.tr("ZIP 本地文件头与目录不一致。"))
             }
             let localExtraLen = Int(bytes.readUInt16LE(at: local + 28))
             let localNameRange = (local + 30)..<(local + 30 + nameLen)
@@ -260,7 +260,7 @@ enum ZipArchive {
                   bytes.subdata(in: localNameRange) == rawName,
                   method != 0 || packed == size
             else {
-                throw WBError.invalidData("ZIP 数据偏移或文件名校验失败。")
+                throw WBError.invalidData(L10n.tr("ZIP 数据偏移或文件名校验失败。"))
             }
             try extractUnicodeNames(
                 from: bytes,
@@ -274,7 +274,7 @@ enum ZipArchive {
                       Int(bytes.readUInt32LE(at: local + 18)) == packed,
                       Int(bytes.readUInt32LE(at: local + 22)) == size
                 else {
-                    throw WBError.invalidData("ZIP 本地记录长度或 CRC 校验不一致。")
+                    throw WBError.invalidData(L10n.tr("ZIP 本地记录长度或 CRC 校验不一致。"))
                 }
             }
 
@@ -283,7 +283,7 @@ enum ZipArchive {
                 totalExpanded > maxTotalExpandedBytes ||
                 pending.count >= maxReadFiles ||
                 (packed > 0 && size > packed * 1100) {
-                throw WBError.limitExceeded("ZIP 中图像过多或解压后过大，请分批导入。")
+                throw WBError.limitExceeded(L10n.tr("ZIP 中图像过多或解压后过大，请分批导入。"))
             }
             pending.append(Pending(
                 local: local,
@@ -296,12 +296,12 @@ enum ZipArchive {
                 crc: crc
             ))
         }
-        guard cursor == eocd else { throw WBError.invalidData("ZIP 中央目录尾端不匹配。") }
+        guard cursor == eocd else { throw WBError.invalidData(L10n.tr("ZIP 中央目录尾端不匹配。")) }
 
         let ordered = pending.sorted { $0.local < $1.local }
         for i in ordered.indices.dropFirst() {
             if ordered[i].local < ordered[i - 1].dataEnd {
-                throw WBError.invalidData("ZIP 中存在重叠的文件记录，已停止读取。")
+                throw WBError.invalidData(L10n.tr("ZIP 中存在重叠的文件记录，已停止读取。"))
             }
         }
 
@@ -321,7 +321,7 @@ enum ZipArchive {
                 decoded = compressed
             }
             guard ZlibCodec.crc32(decoded) == item.crc else {
-                throw WBError.invalidData("ZIP 中的文件未通过 CRC 校验，请检查文件是否完整。")
+                throw WBError.invalidData(L10n.tr("ZIP 中的文件未通过 CRC 校验，请检查文件是否完整。"))
             }
             results.append(ZipEntry(name: item.name, path: item.path, bytes: decoded))
         }
@@ -352,8 +352,8 @@ enum ZipArchive {
     }
 
     private static func indexSource(_ bytes: Data, taken: inout Set<String>) throws -> SourceIndex {
-        guard bytes.count >= 22 else { throw WBError.invalidData("ZIP 目录或文件记录不完整，无法保留原文件。") }
-        guard bytes.count <= maxArchiveBytes else { throw WBError.limitExceeded("ZIP 文件过大，请分批导出。") }
+        guard bytes.count >= 22 else { throw WBError.invalidData(L10n.tr("ZIP 目录或文件记录不完整，无法保留原文件。")) }
+        guard bytes.count <= maxArchiveBytes else { throw WBError.limitExceeded(L10n.tr("ZIP 文件过大，请分批导出。")) }
 
         var eocd = bytes.count - 22
         let minEocd = max(0, eocd - 65_535)
@@ -364,7 +364,7 @@ enum ZipArchive {
             }
             eocd -= 1
         }
-        guard eocd >= minEocd else { throw WBError.invalidData("ZIP 目录或文件记录不完整，无法保留原文件。") }
+        guard eocd >= minEocd else { throw WBError.invalidData(L10n.tr("ZIP 目录或文件记录不完整，无法保留原文件。")) }
 
         let count = Int(bytes.readUInt16LE(at: eocd + 10))
         let dirSize = Int(bytes.readUInt32LE(at: eocd + 12))
@@ -375,10 +375,10 @@ enum ZipArchive {
             offset == Int(UInt32.max) ||
             dirSize == Int(UInt32.max) ||
             (eocd >= 20 && bytes.readUInt32LE(at: eocd - 20) == 0x0706_4B50) {
-            throw WBError.unsupported("暂不支持分卷、加密或 ZIP64 文件，请先在访达中解压。")
+            throw WBError.unsupported(L10n.tr("暂不支持分卷、加密或 ZIP64 文件，请先在访达中解压。"))
         }
-        guard offset + dirSize == eocd else { throw WBError.invalidData("ZIP 目录或文件记录不完整。") }
-        guard count <= maxEntries else { throw WBError.limitExceeded("ZIP 条目过多。") }
+        guard offset + dirSize == eocd else { throw WBError.invalidData(L10n.tr("ZIP 目录或文件记录不完整。")) }
+        guard count <= maxEntries else { throw WBError.limitExceeded(L10n.tr("ZIP 条目过多。")) }
 
         var extents: [SourceExtent] = []
         extents.reserveCapacity(count)
@@ -390,7 +390,7 @@ enum ZipArchive {
         for _ in 0..<count {
             let c = pos
             guard c + 46 <= eocd, bytes.readUInt32LE(at: c) == 0x0201_4B50 else {
-                throw WBError.invalidData("ZIP 目录记录无效。")
+                throw WBError.invalidData(L10n.tr("ZIP 目录记录无效。"))
             }
             let flags = bytes.readUInt16LE(at: c + 8)
             let method = bytes.readUInt16LE(at: c + 10)
@@ -406,18 +406,18 @@ enum ZipArchive {
             let extraAt = c + 46 + n
             let extraEnd = extraAt + extraLen
             pos = extraEnd + commentLen
-            guard pos <= eocd, n > 0, n <= 4096 else { throw WBError.invalidData("ZIP 条目长度异常。") }
+            guard pos <= eocd, n > 0, n <= 4096 else { throw WBError.invalidData(L10n.tr("ZIP 条目长度异常。")) }
             if (flags & 0x2041) != 0 || bytes.readUInt16LE(at: c + 34) != 0 ||
                 local == Int(UInt32.max) || packed == Int(UInt32.max) || size == Int(UInt32.max) {
-                throw WBError.unsupported("暂不支持加密、分卷或 ZIP64 文件。")
+                throw WBError.unsupported(L10n.tr("暂不支持加密、分卷或 ZIP64 文件。"))
             }
             let kind = extAttr >> 28
             if (kind != 0 && kind != 4 && kind != 8) || (extAttr & 0x400) != 0 {
-                throw WBError.invalidData("ZIP 包含不安全链接，已停止打包。")
+                throw WBError.invalidData(L10n.tr("ZIP 包含不安全链接，已停止打包。"))
             }
             expanded += size
             if expanded > maxBundleExpandedBytes || (packed > 0 && size > packed * 1100) {
-                throw WBError.limitExceeded("ZIP 解压后过大。")
+                throw WBError.limitExceeded(L10n.tr("ZIP 解压后过大。"))
             }
             guard local + 30 <= offset,
                   bytes.readUInt32LE(at: local) == 0x0403_4B50,
@@ -426,12 +426,12 @@ enum ZipArchive {
                   Int(bytes.readUInt16LE(at: local + 26)) == n,
                   method != 0 || size == packed
             else {
-                throw WBError.invalidData("ZIP 本地记录损坏。")
+                throw WBError.invalidData(L10n.tr("ZIP 本地记录损坏。"))
             }
             let localExtra = local + 30 + n
             let dataAt = localExtra + Int(bytes.readUInt16LE(at: local + 28))
             var end = dataAt + packed
-            guard end <= offset else { throw WBError.invalidData("ZIP 数据越界。") }
+            guard end <= offset else { throw WBError.invalidData(L10n.tr("ZIP 数据越界。")) }
 
             let rawName = bytes.subdata(in: (c + 46)..<extraAt)
             if try filterEntry(rawName: rawName, utf8Flag: flags & 0x0800 != 0, mode: .general) != nil {
@@ -439,7 +439,7 @@ enum ZipArchive {
                 imageBytes += size
             }
             guard bytes.subdata(in: (local + 30)..<localExtra) == rawName else {
-                throw WBError.invalidData("ZIP 文件名不一致。")
+                throw WBError.invalidData(L10n.tr("ZIP 文件名不一致。"))
             }
             var names: Set<String> = [try decodeName(rawName, utf8Flag: (flags & 0x0800) != 0)]
             try extractUnicodeNames(from: bytes, extraStart: extraAt, extraEnd: extraEnd, rawName: rawName, names: &names)
@@ -451,7 +451,7 @@ enum ZipArchive {
                 let trimmed = isDir ? String(name.dropLast()) : name
                 let key = try normalizedPathKey(trimmed, allowSourceForm: true)
                 if key == "OPEN WB" && !isDir {
-                    throw WBError.invalidData("原 ZIP 中已有名为 Open WB 的文件，无法创建结果目录。")
+                    throw WBError.invalidData(L10n.tr("原 ZIP 中已有名为 Open WB 的文件，无法创建结果目录。"))
                 }
                 taken.insert(key)
                 if key.hasPrefix("OPEN WB/") {
@@ -468,16 +468,16 @@ enum ZipArchive {
                 Int(bytes.readUInt32LE(at: p + 8)) == size
             }
             if (flags & 0x0008) != 0 {
-                guard end + 12 <= offset else { throw WBError.invalidData("ZIP 数据描述符缺失。") }
+                guard end + 12 <= offset else { throw WBError.invalidData(L10n.tr("ZIP 数据描述符缺失。")) }
                 if matchesStats(at: end) {
                     end += 12
                 } else if end + 16 <= offset && bytes.readUInt32LE(at: end) == 0x0807_4B50 && matchesStats(at: end + 4) {
                     end += 16
                 } else {
-                    throw WBError.invalidData("ZIP 数据描述符校验失败。")
+                    throw WBError.invalidData(L10n.tr("ZIP 数据描述符校验失败。"))
                 }
             } else if !matchesStats(at: local + 14) {
-                throw WBError.invalidData("ZIP 头部统计值不一致。")
+                throw WBError.invalidData(L10n.tr("ZIP 头部统计值不一致。"))
             }
 
             extents.append(SourceExtent(
@@ -491,14 +491,14 @@ enum ZipArchive {
                 replacement: nil
             ))
         }
-        guard pos == eocd else { throw WBError.invalidData("ZIP 目录结束位置异常。") }
+        guard pos == eocd else { throw WBError.invalidData(L10n.tr("ZIP 目录结束位置异常。")) }
         extents.sort { $0.local < $1.local }
         var last = 0
         for ext in extents {
-            guard ext.local == last else { throw WBError.invalidData("ZIP 记录存在空洞或重叠。") }
+            guard ext.local == last else { throw WBError.invalidData(L10n.tr("ZIP 记录存在空洞或重叠。")) }
             last = ext.end
         }
-        guard last == offset else { throw WBError.invalidData("ZIP 记录长度与目录偏移不符。") }
+        guard last == offset else { throw WBError.invalidData(L10n.tr("ZIP 记录长度与目录偏移不符。")) }
 
         return SourceIndex(
             locals: bytes.subdata(in: 0..<offset),
@@ -543,7 +543,7 @@ enum ZipArchive {
         let base = ext.isEmpty ? leaf : String(leaf.dropLast(ext.count + 1))
         let dotExt = ext.isEmpty ? "" : ".\(ext)"
         guard leaf.utf8.count <= 255 else {
-            throw WBError.invalidData("结果文件名过长，请缩短后再导出。")
+            throw WBError.invalidData(L10n.tr("结果文件名过长，请缩短后再导出。"))
         }
         for i in 1...(maxEntries + 1) {
             let candidate = i == 1 ? leaf : "\(base) (\(i))\(dotExt)"
@@ -551,12 +551,12 @@ enum ZipArchive {
             let key = try normalizedPathKey(full)
             if taken.contains(key) { continue }
             guard candidate.utf8.count <= 255 else {
-                throw WBError.invalidData("结果文件名过长，请缩短后再导出。")
+                throw WBError.invalidData(L10n.tr("结果文件名过长，请缩短后再导出。"))
             }
             taken.insert(key)
             return Data(full.utf8)
         }
-        throw WBError.limitExceeded("结果条目数量超限。")
+        throw WBError.limitExceeded(L10n.tr("结果条目数量超限。"))
     }
 
     /// Creates a new ZIP containing all original records byte-for-byte (with optional
@@ -567,14 +567,14 @@ enum ZipArchive {
         fczPresentation: [String: Data]? = nil,
         importedSource: WBZipSource? = nil
     ) throws -> Data {
-        guard !additions.isEmpty else { throw WBError.invalidData("没有可打包的结果。") }
+        guard !additions.isEmpty else { throw WBError.invalidData(L10n.tr("没有可打包的结果。")) }
         var taken = Set<String>()
         var source = try indexSource(sourceZip, taken: &taken)
 
         var newLocalSize = source.locals.count
         var hasReplacements = false
         if let requested = fczPresentation, !requested.isEmpty {
-            guard requested.count <= 128 else { throw WBError.limitExceeded("替换记录过多。") }
+            guard requested.count <= 128 else { throw WBError.limitExceeded(L10n.tr("替换记录过多。")) }
             var targets: [String: (path: String, data: Data, found: Bool)] = [:]
             var totalReplace = 0
             for (path, data) in requested {
@@ -584,11 +584,11 @@ enum ZipArchive {
                 guard !data.isEmpty, targets[key] == nil,
                       isXML || (isAllowedFCZPresentationLeaf(leaf) && !isSensorProtectedKey(key))
                 else {
-                    throw WBError.invalidData("FCZ 仅允许更新已确认的分析记录、显示图和预览图。")
+                    throw WBError.invalidData(L10n.tr("FCZ 仅允许更新已确认的分析记录、显示图和预览图。"))
                 }
                 totalReplace += data.count
                 guard data.count <= maxEntryExpandedBytes, totalReplace <= maxTotalExpandedBytes else {
-                    throw WBError.limitExceeded("FCZ 更新数据过大。")
+                    throw WBError.limitExceeded(L10n.tr("FCZ 更新数据过大。"))
                 }
                 targets[key] = (path, data, false)
             }
@@ -605,7 +605,7 @@ enum ZipArchive {
                           ext.method == 0 || ext.method == 8,
                           (ext.flags & ~0x080E) == 0
                     else {
-                        throw WBError.invalidData("FCZ 目标记录不可安全更新。")
+                        throw WBError.invalidData(L10n.tr("FCZ 目标记录不可安全更新。"))
                     }
                     target.found = true
                     targets[key] = target
@@ -615,13 +615,13 @@ enum ZipArchive {
                 }
             }
             guard targets.values.allSatisfy(\.found) else {
-                throw WBError.invalidData("FCZ 缺少待更新的分析记录或预览图。")
+                throw WBError.invalidData(L10n.tr("FCZ 缺少待更新的分析记录或预览图。"))
             }
         }
 
         let totalCount = source.count + additions.count
         guard additions.count <= maxAdditions, totalCount <= maxEntries else {
-            throw WBError.limitExceeded("压缩包条目过多，请分批导出。")
+            throw WBError.limitExceeded(L10n.tr("压缩包条目过多，请分批导出。"))
         }
 
         var middle = newLocalSize
@@ -635,7 +635,7 @@ enum ZipArchive {
             addTotal += item.bytes.count
             addedPayloadTotal += item.bytes.count
             guard item.bytes.count <= maxEntryExpandedBytes, addTotal <= maxTotalExpandedBytes else {
-                throw WBError.limitExceeded("导出内容过大，请分批导出。")
+                throw WBError.limitExceeded(L10n.tr("导出内容过大，请分批导出。"))
             }
             middle += 30 + nameBytes.count + item.bytes.count
             dirSize += 46 + nameBytes.count
@@ -645,7 +645,7 @@ enum ZipArchive {
         let eocdPos = middle + dirSize
         let finalLength = eocdPos + 22 + source.comment.count
         guard finalLength <= maxArchiveBytes else {
-            throw WBError.limitExceeded("打包后的压缩包超过 384 MiB，请分批导出。")
+            throw WBError.limitExceeded(L10n.tr("打包后的压缩包超过 384 MiB，请分批导出。"))
         }
 
         // FCZ uses a separate entry filter and verifies the reconstructed archive on readback.
@@ -667,7 +667,7 @@ enum ZipArchive {
             let baseBytes = archive?.decodedBytes ?? sourceZip.count
             let zipGrowthOverhead = max(0, (finalLength - sourceZip.count) - addedPayloadTotal)
             var budget = WBFileLoader.maxSharedDecodedBytes - baseBytes - zipGrowthOverhead
-            let resultLimit = WBError.limitExceeded("压缩包重新打开时无法载入全部结果图，请单独导出。")
+            let resultLimit = WBError.limitExceeded(L10n.tr("压缩包重新打开时无法载入全部结果图，请单独导出。"))
             guard budget >= 0 else { throw resultLimit }
             for item in additions {
                 let result: WBImportResult
@@ -719,7 +719,7 @@ enum ZipArchive {
                     at += len
                 }
             }
-            guard at == newLocalSize else { throw WBError.invalidData("ZIP 重建偏移校验失败。") }
+            guard at == newLocalSize else { throw WBError.invalidData(L10n.tr("ZIP 重建偏移校验失败。")) }
         } else {
             out.replaceSubrange(0..<source.locals.count, with: source.locals)
         }

@@ -134,20 +134,78 @@ struct StoreOwner: Hashable, Sendable {
     }
 }
 
+enum StoreNotice: Equatable, Sendable {
+    case invalidBundleID
+    case storeTimeout
+    case receiptVerificationFailed
+    case accountChanged
+    case localCacheUpdateFailed
+    case transactionVerificationFailed
+    case transactionAccountMismatch
+    case transactionNotActiveYet
+    case purchasePending
+    case transactionIncomplete
+    case purchaseFailed
+    case restoreNotFound
+    case restoreTrialExpired
+    case restoreRevoked
+    case restoreFailed
+
+    var localizedText: String {
+        switch self {
+        case .invalidBundleID: L10n.tr("应用标识不正确，无法验证购买。")
+        case .storeTimeout: L10n.tr("暂时无法连接 App Store，请重新检查或恢复购买。")
+        case .receiptVerificationFailed: L10n.tr("未能验证 App Store 凭证，请重试或恢复购买。")
+        case .accountChanged: L10n.tr("商店账户发生了变化，请重新检查或恢复购买。")
+        case .localCacheUpdateFailed: L10n.tr("无法更新本地授权缓存，已暂停使用权限，请重启应用后重试。")
+        case .transactionVerificationFailed: L10n.tr("未能验证交易，请恢复购买。")
+        case .transactionAccountMismatch: L10n.tr("交易与当前商店账户不匹配，请确认账户后恢复购买。")
+        case .transactionNotActiveYet: L10n.tr("交易尚未生效，请重新检查购买。")
+        case .purchasePending: L10n.tr("正在等待 Apple 确认，批准后将自动解锁。")
+        case .transactionIncomplete: L10n.tr("交易尚未完成，请稍后恢复购买。")
+        case .purchaseFailed: L10n.tr("购买未完成，请检查 App Store 连接后重试。")
+        case .restoreNotFound: L10n.tr("未找到有效购买，请确认使用了原购买账户。")
+        case .restoreTrialExpired: L10n.tr("未找到永久解锁记录，当前 3 天试用已结束。")
+        case .restoreRevoked: L10n.tr("永久解锁记录已被撤销，如需继续使用请重新购买。")
+        case .restoreFailed: L10n.tr("恢复购买未完成，请检查 App Store 账户后重试。")
+        }
+    }
+}
+
 @MainActor
 final class StorePurchases: ObservableObject {
     @Published private(set) var access: StoreAccess = .checking
     @Published private(set) var appRejected = false
     @Published private(set) var products: [String: Product] = [:]
     @Published private(set) var busy = false
-    @Published private(set) var notice: String?
+    @Published private(set) var noticeMessage: StoreNotice?
     @Published private(set) var loading = false
+
+    var notice: String? { noticeMessage?.localizedText }
+
+    struct VerifiedRefreshItem: Sendable {
+        let owner: StoreOwner
+        let order: StoreOrder
+        let revisionKey: String
+    }
+
+    private struct RefreshFlight {
+        let epoch: UInt64
+        let task: Task<Void, Never>
+        var watchdogID: UInt64 = 0
+        var watchdog: Task<Void, Never>?
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+    }
 
     private var owner: StoreOwner?
     private var record = StoreRecord()
     private var keychainWritable = true
     private var started = false
-    private var revision = 0
+    private var inFlightRefresh: RefreshFlight?
+    private var refreshEpoch: UInt64 = 0
+    private var refreshStateVersion: UInt64 = 0
+    private var refreshPending = false
+    var refreshTimeout: Duration = .seconds(12)
     private var catalogRevision = 0
     private var expiryTimer: Task<Void, Never>?
     private var lastSave = Date.distantPast
@@ -173,6 +231,9 @@ final class StorePurchases: ObservableObject {
     }
 
     var price: String? { products[StoreID.lifetime]?.displayPrice }
+    var canBuy: Bool {
+        !appRejected && access != .checking && access != .lifetime && price != nil
+    }
     var canTry: Bool {
         !appRejected && access == .locked && products[StoreID.trial]?.price == 0 && price != nil
     }
@@ -183,7 +244,7 @@ final class StorePurchases: ObservableObject {
         guard Bundle.main.bundleIdentifier == StoreID.bundle else {
             appRejected = true
             access = .locked
-            notice = "应用标识不正确，无法验证购买。"
+            noticeMessage = .invalidBundleID
             return
         }
         Task {
@@ -231,82 +292,185 @@ final class StorePurchases: ObservableObject {
         }
     }
 
-    /// Collects AppTransaction, currentEntitlements, latest transactions, and all queued
-    /// `pendingTransactions` atomically. Publishes once after full revocation merge, and
-    /// finishes queued transactions ONLY after persistence/invalidation succeeds.
-    func refresh() async {
-        guard Bundle.main.bundleIdentifier == StoreID.bundle else { return }
-        revision += 1
-        let token = revision
+    /// Returns whether `epoch` is still the active (non-timed-out) refresh epoch.
+    func isCurrentRefreshEpoch(_ epoch: UInt64) -> Bool {
+        epoch == refreshEpoch
+    }
 
+    /// Captures the current monotonic state version for mid-cycle staleness checks.
+    func currentRefreshStateVersion() -> UInt64 {
+        refreshStateVersion
+    }
+
+    /// Marks that transaction/entitlement inputs changed so any in-flight refresh snapshot
+    /// must be discarded and rerun before publishing.
+    func noteRefreshStateChanged() {
+        refreshStateVersion &+= 1
+    }
+
+    /// Checks whether a refresh cycle may commit its collected snapshot.
+    /// - If `epoch` has timed out or been superseded, returns `false` without mutating any state.
+    /// - If `epoch` is active but a newer transaction/revocation or refresh request arrived since
+    ///   `cycleVersion`, marks `refreshPending = true` so the coalesced loop reruns immediately,
+    ///   and returns `false` so the stale snapshot is discarded without publishing or finishing.
+    func shouldCommitRefreshCycle(epoch: UInt64, cycleVersion: UInt64) -> Bool {
+        guard epoch == refreshEpoch else { return false }
+        if cycleVersion != refreshStateVersion {
+            refreshPending = true
+            return false
+        }
+        return true
+    }
+
+    private func armRefreshWatchdog(for epoch: UInt64) {
+        guard var flight = inFlightRefresh,
+              flight.epoch == epoch,
+              epoch == refreshEpoch
+        else { return }
+        flight.watchdog?.cancel()
+        flight.watchdogID &+= 1
+        let watchdogID = flight.watchdogID
+        let timeout = refreshTimeout
+        flight.watchdog = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.handleRefreshTimeout(for: epoch, watchdogID: watchdogID)
+        }
+        inFlightRefresh = flight
+    }
+
+    private func completeRefreshFlight(epoch: UInt64) {
+        guard let flight = inFlightRefresh,
+              flight.epoch == epoch,
+              epoch == refreshEpoch
+        else { return }
+        inFlightRefresh = nil
+        flight.watchdog?.cancel()
+        for waiter in flight.waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func handleRefreshTimeout(for epoch: UInt64, watchdogID: UInt64) {
+        guard let flight = inFlightRefresh,
+              flight.epoch == epoch,
+              flight.watchdogID == watchdogID,
+              epoch == refreshEpoch
+        else { return }
+
+        // Invalidate the hung epoch and detach `inFlightRefresh` BEFORE resuming waiters so any
+        // late completion from the hung task can NEVER mutate state or finish transactions, and
+        // subsequent Retry / Restore / Buy calls can immediately launch a fresh cycle on a new epoch.
+        refreshEpoch &+= 1
+        refreshPending = false
+        inFlightRefresh = nil
+        flight.watchdog?.cancel()
+        flight.task.cancel()
+
+        if access != .lifetime {
+            noticeMessage = .storeTimeout
+        }
         if access == .checking {
-            Task {
-                try? await Task.sleep(for: .seconds(12))
-                guard revision == token, access == .checking else { return }
-                notice = "暂时无法连接 App Store，请重新检查或恢复购买。"
-                access = .locked
+            access = .locked
+        }
+
+        for waiter in flight.waiters {
+            waiter.resume(returning: false)
+        }
+    }
+
+    /// Single-flight coalesced refresh runner with epoch-based timeout detachment:
+    /// - Concurrent callers (`receive()`, `restore()`, `scenePhase`, `Storefront.updates`)
+    ///   mark `refreshPending = true`, increment `refreshStateVersion`, and await the active
+    ///   coalesced loop until a cycle starting at or after their request completes.
+    /// - Each cycle is bounded by `refreshTimeout` (12s by default). If a cycle hangs past the
+    ///   deadline, the watchdog advances `refreshEpoch`, detaches `inFlightRefresh`, sets the
+    ///   timeout state cleanly, and unblocks all waiters with `false`.
+    @discardableResult
+    func runCoalescedRefresh(_ cycle: @escaping @MainActor (UInt64) async -> Void) async -> Bool {
+        if let active = inFlightRefresh {
+            let epoch = active.epoch
+            refreshPending = true
+            noteRefreshStateChanged()
+            return await withCheckedContinuation { continuation in
+                if self.inFlightRefresh?.epoch == epoch {
+                    self.inFlightRefresh?.waiters.append(continuation)
+                } else {
+                    continuation.resume(returning: epoch == self.refreshEpoch)
+                }
             }
         }
 
-        // 1. Verify AppTransaction. If previously rejected, only a fresh verified proof may clear `appRejected`.
-        var verifiedAppOwner: StoreOwner?
-        do {
-            let appResult = try await AppTransaction.shared
-            guard token == revision else { return }
-            guard case .verified(let proof) = appResult,
-                  proof.bundleID == StoreID.bundle,
-                  !Self.isAppTransactionRevoked(proof),
-                  StoreID.environments.contains(proof.environment.rawValue)
-            else {
-                appRejected = true
-                owner = nil
-                record = StoreRecord()
-                access = .locked
-                notice = "未能验证 App Store 凭证，请重试或恢复购买。"
-                return
-            }
-            appRejected = false
-            verifiedAppOwner = StoreOwner(
-                environment: proof.environment.rawValue,
-                scope: StoreAccountScope(rawAccountID: proof.appTransactionID)
-            )
-        } catch {
-            guard token == revision else { return }
-            if appRejected {
-                owner = nil
-                record = StoreRecord()
-                access = .locked
-                notice = "未能验证 App Store 凭证，请重试或恢复购买。"
-                return
-            }
+        refreshEpoch &+= 1
+        let epoch = refreshEpoch
+        refreshPending = false
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            repeat {
+                guard epoch == self.refreshEpoch else { return }
+                self.refreshPending = false
+                self.armRefreshWatchdog(for: epoch)
+                await cycle(epoch)
+                guard epoch == self.refreshEpoch else { return }
+            } while self.refreshPending
+            self.completeRefreshFlight(epoch: epoch)
         }
-        guard token == revision else { return }
+        inFlightRefresh = RefreshFlight(epoch: epoch, task: task)
 
-        // 2. Collect ALL verified orders (queued pending + currentEntitlements + latest for refunds)
-        var orders: [Transaction] = Array(pendingTransactions.values).filter(valid)
-        for await result in Transaction.currentEntitlements {
-            if case .verified(let tx) = result, valid(tx) { orders.append(tx) }
+        return await withCheckedContinuation { continuation in
+            if self.inFlightRefresh?.epoch == epoch {
+                self.inFlightRefresh?.waiters.append(continuation)
+            } else {
+                continuation.resume(returning: epoch == self.refreshEpoch)
+            }
         }
-        for id in StoreID.products {
-            if case .verified(let tx) = await Transaction.latest(for: id), valid(tx) { orders.append(tx) }
+    }
+
+    /// Collects AppTransaction, currentEntitlements, latest transactions, and all queued
+    /// `pendingTransactions` atomically inside a single-flight coalesced refresh cycle.
+    /// Publishes once after full revocation merge, discards stale mid-cycle snapshots, and
+    /// finishes queued transactions ONLY after persistence/invalidation succeeds.
+    @discardableResult
+    func refresh() async -> Bool {
+        guard Bundle.main.bundleIdentifier == StoreID.bundle else { return false }
+        return await runCoalescedRefresh { [weak self] epoch in
+            await self?.performRefreshCycle(epoch: epoch)
         }
-        guard token == revision else { return }
+    }
+
+    /// Atomically resolves owner, loads cache, merges orders, verifies BOTH `epoch` and
+    /// `cycleVersion`, and publishes state once on `@MainActor`.
+    /// Returns the merged revision keys when committed and safely persisted/invalidated,
+    /// or `nil` if discarded (stale/timed out), rejected, or unsafe to finish.
+    @discardableResult
+    func commitRefreshSnapshot(
+        epoch: UInt64,
+        cycleVersion: UInt64,
+        verifiedAppOwner: StoreOwner?,
+        nextAppRejected: Bool,
+        items: [VerifiedRefreshItem]
+    ) -> Set<String>? {
+        guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: cycleVersion) else {
+            return nil
+        }
 
         // 3. Enforce single consistent StoreOwner across AppTransaction + all collected transactions
         let resolvedOwner: StoreOwner?
         if let appOwner = verifiedAppOwner {
             resolvedOwner = appOwner
         } else {
-            let txOwners = Set(orders.map {
-                StoreOwner(environment: $0.environment.rawValue, scope: StoreAccountScope(rawAccountID: $0.appTransactionID))
-            })
+            let txOwners = Set(items.map(\.owner))
             if txOwners.count > 1 {
                 appRejected = true
                 owner = nil
                 record = StoreRecord()
                 access = .locked
-                notice = "商店账户发生了变化，请重新检查或恢复购买。"
-                return
+                noticeMessage = .accountChanged
+                return nil
             }
             resolvedOwner = txOwners.first ?? owner
         }
@@ -338,46 +502,124 @@ final class StorePurchases: ObservableObject {
 
         // 5. Merge only transactions matching resolvedOwner
         var mergedKeys = Set<String>()
-        for tx in orders {
-            let txOwner = StoreOwner(
-                environment: tx.environment.rawValue,
-                scope: StoreAccountScope(rawAccountID: tx.appTransactionID)
-            )
-            if let resolvedOwner, txOwner != resolvedOwner { continue }
-            candidateRecord.merge(StoreOrder(
-                product: tx.productID,
-                originalID: tx.originalID,
-                start: min(tx.originalPurchaseDate, tx.purchaseDate),
-                signed: tx.signedDate,
-                revoked: tx.revocationDate != nil
-            ))
-            mergedKeys.insert(Self.transactionRevisionKey(tx))
+        for item in items {
+            if let resolvedOwner, item.owner != resolvedOwner { continue }
+            candidateRecord.merge(item.order)
+            mergedKeys.insert(item.revisionKey)
         }
 
-        // 6. Commit atomically with clock sampled strictly AFTER all awaits
-        guard token == revision else { return }
-        if !appRejected { notice = nil }
+        // 6. Commit atomically with clock sampled strictly AFTER all awaits.
+        //    Final guard ensures a timed-out epoch or stale mid-cycle snapshot never publishes.
+        guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: cycleVersion) else {
+            return nil
+        }
+        appRejected = nextAppRejected
+        if !appRejected { noticeMessage = nil }
         owner = resolvedOwner
         record = candidateRecord
         keychainWritable = canWriteKeychain
         if ownerChanged { lastSave = .distantPast }
         let persistedSafely = reconcile(forceSave: !mergedKeys.isEmpty)
+        return persistedSafely ? mergedKeys : nil
+    }
+
+    private func performRefreshCycle(epoch: UInt64) async {
+        guard epoch == refreshEpoch else { return }
+        let startVersion = refreshStateVersion
+
+        // 1. Verify AppTransaction. If previously rejected, only a fresh verified proof may clear `appRejected`.
+        var verifiedAppOwner: StoreOwner?
+        var nextAppRejected = appRejected
+        do {
+            let appResult = try await AppTransaction.shared
+            guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: startVersion) else { return }
+            guard case .verified(let proof) = appResult,
+                  proof.bundleID == StoreID.bundle,
+                  !Self.isAppTransactionRevoked(proof),
+                  StoreID.environments.contains(proof.environment.rawValue)
+            else {
+                appRejected = true
+                owner = nil
+                record = StoreRecord()
+                access = .locked
+                noticeMessage = .receiptVerificationFailed
+                return
+            }
+            nextAppRejected = false
+            verifiedAppOwner = StoreOwner(
+                environment: proof.environment.rawValue,
+                scope: StoreAccountScope(rawAccountID: proof.appTransactionID)
+            )
+        } catch {
+            guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: startVersion) else { return }
+            if appRejected {
+                owner = nil
+                record = StoreRecord()
+                access = .locked
+                noticeMessage = .receiptVerificationFailed
+                return
+            }
+        }
+
+        // 2. Capture version right before collecting transactions, then collect ALL verified orders
+        //    (queued pending + currentEntitlements + latest for refunds).
+        guard epoch == refreshEpoch else { return }
+        let cycleVersion = refreshStateVersion
+        var orders: [Transaction] = Array(pendingTransactions.values).filter(valid)
+        for await result in Transaction.currentEntitlements {
+            guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: cycleVersion) else { return }
+            if case .verified(let tx) = result, valid(tx) { orders.append(tx) }
+        }
+        guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: cycleVersion) else { return }
+        for id in StoreID.products {
+            guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: cycleVersion) else { return }
+            let latest = await Transaction.latest(for: id)
+            guard shouldCommitRefreshCycle(epoch: epoch, cycleVersion: cycleVersion) else { return }
+            if case .verified(let tx) = latest, valid(tx) { orders.append(tx) }
+        }
+
+        let items = orders.map { tx in
+            VerifiedRefreshItem(
+                owner: StoreOwner(
+                    environment: tx.environment.rawValue,
+                    scope: StoreAccountScope(rawAccountID: tx.appTransactionID)
+                ),
+                order: StoreOrder(
+                    product: tx.productID,
+                    originalID: tx.originalID,
+                    start: min(tx.originalPurchaseDate, tx.purchaseDate),
+                    signed: tx.signedDate,
+                    revoked: tx.revocationDate != nil
+                ),
+                revisionKey: Self.transactionRevisionKey(tx)
+            )
+        }
+
+        // Steps 3–6: atomically verify epoch & cycleVersion, merge, persist, and publish.
+        guard let mergedKeys = commitRefreshSnapshot(
+            epoch: epoch,
+            cycleVersion: cycleVersion,
+            verifiedAppOwner: verifiedAppOwner,
+            nextAppRejected: nextAppRejected,
+            items: items
+        ) else {
+            return
+        }
 
         // 7. Finish only queued transaction revisions that were confirmed merged & safely persisted/invalidated.
         // Claim matching revisions synchronously BEFORE any `await tx.finish()` so a newer revision
         // arriving during suspension is never deleted from `pendingTransactions`.
-        if persistedSafely {
-            var readyToFinish: [(key: String, tx: Transaction)] = []
-            for (key, tx) in pendingTransactions where mergedKeys.contains(key) {
-                readyToFinish.append((key, tx))
-            }
-            for item in readyToFinish {
-                pendingTransactions.removeValue(forKey: item.key)
-            }
-            for item in readyToFinish {
-                if finishedTransactionKeys.insert(item.key).inserted {
-                    await item.tx.finish()
-                }
+        var readyToFinish: [(key: String, tx: Transaction)] = []
+        for (key, tx) in pendingTransactions where mergedKeys.contains(key) {
+            readyToFinish.append((key, tx))
+        }
+        for item in readyToFinish {
+            pendingTransactions.removeValue(forKey: item.key)
+        }
+        for item in readyToFinish {
+            guard epoch == refreshEpoch else { return }
+            if finishedTransactionKeys.insert(item.key).inserted {
+                await item.tx.finish()
             }
         }
     }
@@ -412,7 +654,7 @@ final class StorePurchases: ObservableObject {
                     let cleared = owner.invalidate()
                     if !cleared {
                         safeToFinish = false
-                        notice = "无法更新本地授权缓存，已暂停使用权限，请重启应用后重试。"
+                        noticeMessage = .localCacheUpdateFailed
                     }
                 }
             }
@@ -454,12 +696,14 @@ final class StorePurchases: ObservableObject {
 
     private func receive(_ result: VerificationResult<Transaction>) async {
         guard case .verified(let tx) = result, valid(tx) else {
-            notice = "未能验证交易，请恢复购买。"
+            noticeMessage = .transactionVerificationFailed
             return
         }
         let key = Self.transactionRevisionKey(tx)
         pendingTransactions[key] = tx
-        await refresh()
+        noteRefreshStateChanged()
+        let completed = await refresh()
+        guard completed else { return }
         if pendingTransactions[key] != nil {
             let txOwner = StoreOwner(
                 environment: tx.environment.rawValue,
@@ -467,10 +711,11 @@ final class StorePurchases: ObservableObject {
             )
             if appRejected || (owner != nil && owner != txOwner) {
                 pendingTransactions.removeValue(forKey: key)
-                notice = "交易与当前商店账户不匹配，请确认账户后恢复购买。"
+                noteRefreshStateChanged()
+                noticeMessage = .transactionAccountMismatch
             }
         } else if access == .locked {
-            notice = "交易尚未生效，请重新检查购买。"
+            noticeMessage = .transactionNotActiveYet
         }
     }
 
@@ -480,21 +725,21 @@ final class StorePurchases: ObservableObject {
               id == StoreID.lifetime || (id == StoreID.trial && canTry)
         else { return }
         busy = true
-        notice = nil
+        noticeMessage = nil
         defer { busy = false }
         do {
             switch try await product.purchase() {
             case .success(let result):
                 await receive(result)
             case .pending:
-                notice = "正在等待 Apple 确认，批准后将自动解锁。"
+                noticeMessage = .purchasePending
             case .userCancelled:
                 break
             @unknown default:
-                notice = "交易尚未完成，请稍后恢复购买。"
+                noticeMessage = .transactionIncomplete
             }
         } catch {
-            notice = "购买未完成，请检查 App Store 连接后重试。"
+            noticeMessage = .purchaseFailed
         }
     }
 
@@ -502,16 +747,25 @@ final class StorePurchases: ObservableObject {
     func restore() async {
         guard !busy else { return }
         busy = true
-        notice = nil
+        noticeMessage = nil
         defer { busy = false }
         do {
             try await AppStore.sync()
-            await refresh()
-            if access == .locked {
-                notice = "未找到有效购买，请确认使用了原购买账户。"
+            let completed = await refresh()
+            if completed && noticeMessage == nil {
+                switch access {
+                case .locked:
+                    noticeMessage = .restoreNotFound
+                case .expired:
+                    noticeMessage = .restoreTrialExpired
+                case .revoked:
+                    noticeMessage = .restoreRevoked
+                default:
+                    break
+                }
             }
         } catch {
-            notice = "恢复购买未完成，请检查 App Store 账户后重试。"
+            noticeMessage = .restoreFailed
         }
     }
 }

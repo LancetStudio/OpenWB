@@ -16,9 +16,9 @@ struct StoreWorkspace: View {
                             HStack {
                                 Image(systemName: "clock")
                                     .accessibilityHidden(true)
-                                Text("试用至 \(end.formatted(date: .abbreviated, time: .shortened))")
+                                Text(L10n.fmt("试用至 %@", L10n.formatDate(end)))
                                 Spacer()
-                                Button("永久解锁…") { showingOffer = true }
+                                Button(L10n.tr("永久解锁…")) { showingOffer = true }
                                     .buttonStyle(.borderedProminent)
                                     .buttonBorderShape(.capsule)
                             }
@@ -36,7 +36,7 @@ struct StoreWorkspace: View {
                     .background(.background)
             }
         }
-        .frame(minWidth: 1000, minHeight: 620)
+        .frame(minWidth: 1048, minHeight: 620)
         .onAppear { store.start() }
         .onChange(of: store.access, initial: true) { _, newValue in
             showingOffer = false
@@ -60,56 +60,57 @@ struct StoreOffer: View {
 
     private var title: String {
         switch store.access {
-        case .checking: "正在验证购买…"
-        case .expired: "3 天试用已结束"
-        case .revoked: "永久解锁已撤销"
-        case .trial: "正在免费试用"
-        case .locked: "免费试用 3 天"
-        case .lifetime: "已永久解锁"
+        case .checking: L10n.tr("正在验证购买…")
+        case .expired: L10n.tr("3 天试用已结束")
+        case .revoked: L10n.tr("永久解锁已撤销")
+        case .trial: L10n.tr("正在免费试用")
+        case .locked: L10n.tr("免费试用 3 天")
+        case .lifetime: L10n.tr("已永久解锁")
         }
     }
 
     var body: some View {
         VStack(spacing: 20) {
-            BrandHeader(subtitle: "查看 FCZ、SCN、TIFF 与 PNG 曝光图，无损调节色阶、对齐 Marker 与标注泳道。")
+            BrandHeader(subtitle: L10n.tr("查看 FCZ、SCN、TIFF 与 PNG 曝光图，无损调节色阶、对齐 Marker 与标注泳道。"))
             VStack(spacing: 12) {
                 Text(title).font(.title2.bold())
                 if store.access == .checking {
                     ProgressView().controlSize(.small)
                 } else if store.access == .lifetime {
-                    Label("已永久解锁全部功能，无订阅限制。", systemImage: "checkmark.seal.fill")
+                    Label(L10n.tr("已永久解锁全部功能，无订阅限制。"), systemImage: "checkmark.seal.fill")
                         .foregroundStyle(.green)
-                    Text("全部图像处理与导出均在本机离线完成，无需再次购买。")
+                    Text(L10n.tr("全部图像处理与导出均在本机离线完成，无需再次购买。"))
                         .foregroundStyle(.secondary)
                 } else {
                     if store.access == .locked {
-                        Text("确认领取后可使用全部功能 72 小时，试用结束不会自动扣费。")
+                        Text(L10n.tr("确认领取后可使用全部功能 72 小时，试用结束不会自动扣费。"))
                     } else if case .trial(let end) = store.access {
-                        Text("试用至 \(end.formatted(date: .abbreviated, time: .shortened))，到期不会自动扣费。")
+                        Text(L10n.fmt("试用至 %@，到期不会自动扣费。", L10n.formatDate(end)))
                     }
-                    Text("试用到期后，打开图像、标注和导出需要永久解锁。原文件及未保存工作均不受影响。")
+                    Text(L10n.tr("试用到期后，打开图像、标注和导出需要永久解锁。原文件及未保存工作均不受影响。"))
                         .foregroundStyle(.secondary)
                     if store.price != nil {
-                        Text("一次购买，永久使用全部功能，无订阅。")
+                        Text(L10n.tr("一次购买，永久使用全部功能，无订阅。"))
                     }
                     VStack(spacing: 10) {
                         if store.access == .locked {
-                            CapsuleAction("开始 3 天免费试用", primary: true) {
+                            CapsuleAction(L10n.tr("开始 3 天免费试用"), primary: true) {
                                 Task { await store.buy(StoreID.trial) }
                             }
                             .disabled(!store.canTry)
                         }
                         if let price = store.price {
-                            CapsuleAction("永久解锁  \(price)", primary: store.access != .locked) {
+                            CapsuleAction(L10n.fmt("永久解锁  %@", price), primary: store.access != .locked) {
                                 Task { await store.buy(StoreID.lifetime) }
                             }
+                            .disabled(!store.canBuy)
                         }
                     }
                     .frame(maxWidth: 320)
                     if store.loading {
-                        ProgressView("正在获取 App Store 价格…").controlSize(.small)
-                    } else if store.price == nil || (store.access == .locked && !store.canTry) {
-                        Text("部分商品暂不可用，请检查 App Store 连接后重试。")
+                        ProgressView(L10n.tr("正在获取 App Store 价格…")).controlSize(.small)
+                    } else if !store.appRejected && (store.price == nil || (store.access == .locked && !store.canTry)) {
+                        Text(L10n.tr("部分商品暂不可用，请检查 App Store 连接后重试。"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -126,14 +127,14 @@ struct StoreOffer: View {
 
             HStack(spacing: 24) {
                 if store.access != .lifetime {
-                    Button("恢复购买") { Task { await store.restore() } }
-                    Button("重新检查") {
+                    Button(L10n.tr("恢复购买")) { Task { await store.restore() } }
+                    Button(L10n.tr("重新检查")) {
                         store.loadCatalog()
                         Task { await store.refresh() }
                     }
                 }
                 if let dismiss {
-                    Button("返回工作区", action: dismiss).keyboardShortcut(.cancelAction)
+                    Button(L10n.tr("返回工作区"), action: dismiss).keyboardShortcut(.cancelAction)
                 }
                 if store.busy { ProgressView().controlSize(.small) }
             }

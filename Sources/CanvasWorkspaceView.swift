@@ -38,8 +38,17 @@ struct CanvasWorkspaceView: View {
     }
 
     private var topControlBar: some View {
+        ViewThatFits(in: .horizontal) {
+            topControlBarRow(compactActions: false)
+            topControlBarRow(compactActions: true)
+        }
+        .frame(maxWidth: .infinity, minHeight: 52)
+    }
+
+    @ViewBuilder
+    private func topControlBarRow(compactActions: Bool) -> some View {
         HStack(spacing: 8) {
-            Picker("工具模式", selection: Binding(
+            Picker(L10n.tr("工具模式"), selection: Binding(
                 get: { state.activeTool },
                 set: { next in
                     if next == .marker && state.activeFrame?.marker == nil {
@@ -50,13 +59,13 @@ struct CanvasWorkspaceView: View {
                 }
             )) {
                 ForEach(WBToolMode.allCases) { tool in
-                    Text(tool.rawValue).tag(tool)
+                    Text(tool.localizedTitle).tag(tool)
                 }
             }
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.large)
-            .frame(minWidth: 232, idealWidth: 268, maxWidth: 280)
+            .fixedSize()
 
             Spacer(minLength: 4)
 
@@ -64,37 +73,43 @@ struct CanvasWorkspaceView: View {
                 Button {
                     state.rotateLeft90()
                 } label: {
-                    Label("左转 90°", systemImage: "rotate.left")
+                    Label(L10n.tr("左转 90°"), systemImage: "rotate.left")
                         .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
-                .help("向左旋转 90° (⌘L)")
+                .help(L10n.tr("向左旋转 90° (⌘L)"))
 
                 Button {
                     state.rotateRight90()
                 } label: {
-                    Label("右转 90°", systemImage: "rotate.right")
+                    Label(L10n.tr("右转 90°"), systemImage: "rotate.right")
                         .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
-                .help("向右旋转 90° (⌘R)")
+                .help(L10n.tr("向右旋转 90° (⌘R)"))
             }
 
             Button {
                 state.toggleInvert()
             } label: {
-                Label("反相", systemImage: "circle.lefthalf.filled")
+                if compactActions {
+                    Label(L10n.tr("反相"), systemImage: "circle.lefthalf.filled")
+                        .labelStyle(.iconOnly)
+                } else {
+                    Label(L10n.tr("反相"), systemImage: "circle.lefthalf.filled")
+                }
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
             .tint(state.activeFrame?.displayInverted == true ? .accentColor : nil)
-            .help("反相显示 (⇧⌘I)")
+            .fixedSize()
+            .help(L10n.tr("反相显示 (⇧⌘I)"))
 
-            CompareOriginalButton(isComparing: $state.isComparingOriginal)
+            CompareOriginalButton(isComparing: $state.isComparingOriginal, compact: compactActions)
+                .fixedSize()
         }
-        .frame(minHeight: 52)
     }
 
     private func rotationHUD(frame: WBFrame) -> some View {
@@ -106,7 +121,7 @@ struct CanvasWorkspaceView: View {
                 .frame(minWidth: 48, alignment: .center)
             if frame.isRotated && !state.isAdjustingRotation {
                 Divider().frame(height: 14)
-                Button("归零") {
+                Button(L10n.tr("归零")) {
                     state.resetRotation()
                 }
                 .buttonStyle(.borderless)
@@ -115,7 +130,7 @@ struct CanvasWorkspaceView: View {
             }
             if state.activeTool == .rotate && !state.isAdjustingRotation {
                 Divider().frame(height: 14)
-                Text("拖动任意位置自由旋转 · ⇧ 15° 吸附")
+                Text(L10n.tr("拖动任意位置自由旋转 · ⇧ 15° 吸附"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -129,16 +144,16 @@ struct CanvasWorkspaceView: View {
     private func floatingHUD(frame: WBFrame) -> some View {
         HStack(spacing: 10) {
             Toggle(isOn: $state.showLaneBoxes) {
-                Label("泳道框", systemImage: "rectangle.split.3x1")
+                Label(L10n.tr("泳道框"), systemImage: "rectangle.split.3x1")
             }
             .toggleStyle(.button)
-            .help("显示或隐藏泳道框")
+            .help(L10n.tr("显示或隐藏泳道框"))
 
             Toggle(isOn: $state.showLaneLabels) {
-                Label("编号", systemImage: "number")
+                Label(L10n.tr("编号"), systemImage: "number")
             }
             .toggleStyle(.button)
-            .help("显示或隐藏泳道编号")
+            .help(L10n.tr("显示或隐藏泳道编号"))
 
             if frame.marker != nil {
                 Toggle(isOn: Binding(
@@ -147,10 +162,10 @@ struct CanvasWorkspaceView: View {
                         state.mutateActive { $0.marker?.show = show }
                     }
                 )) {
-                    Label("Marker", systemImage: "ruler")
+                    Label(L10n.tr("Marker"), systemImage: "ruler")
                 }
                 .toggleStyle(.button)
-                .help("显示或隐藏 Marker")
+                .help(L10n.tr("显示或隐藏 Marker"))
             }
 
             Divider().frame(height: 16)
@@ -158,9 +173,9 @@ struct CanvasWorkspaceView: View {
             Button {
                 state.zoomOut()
             } label: {
-                Label("缩小", systemImage: "minus.magnifyingglass")
+                Label(L10n.tr("缩小"), systemImage: "minus.magnifyingglass")
             }
-            .help("缩小 (⌘−)")
+            .help(L10n.tr("缩小 (⌘−)"))
 
             Button {
                 if state.isFitting {
@@ -169,18 +184,24 @@ struct CanvasWorkspaceView: View {
                     state.resetViewportToFit()
                 }
             } label: {
-                Text(state.isFitting ? "适应" : Double(state.zoomScale).formatted(.percent.precision(.fractionLength(state.zoomScale < 0.01 ? 2 : 0))))
+                Text(
+                    state.isFitting
+                        ? L10n.tr("适应")
+                        : Double(state.zoomScale).formatted(
+                            .percent.precision(.fractionLength(state.zoomScale < 0.01 ? 2 : 0)).locale(state.effectiveLocale)
+                        )
+                )
                     .monospacedDigit()
                     .frame(minWidth: 42)
             }
-            .help("在适应窗口 (⌘0) 与 100% (⌘1) 之间切换")
+            .help(L10n.tr("在适应窗口 (⌘0) 与 100% (⌘1) 之间切换"))
 
             Button {
                 state.zoomIn()
             } label: {
-                Label("放大", systemImage: "plus.magnifyingglass")
+                Label(L10n.tr("放大"), systemImage: "plus.magnifyingglass")
             }
-            .help("放大 (⌘+)")
+            .help(L10n.tr("放大 (⌘+)"))
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
@@ -194,14 +215,31 @@ struct CanvasWorkspaceView: View {
         HStack(spacing: 10) {
             if let frame = state.activeFrame {
                 if frame.isDerived {
-                    Text("派生副本")
+                    Text(L10n.tr("派生副本"))
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(Color.orange.opacity(0.16), in: Capsule())
                         .foregroundStyle(.orange)
                 }
-                Text("\(frame.formatLabel) · \(frame.displayWidth) × \(frame.displayHeight) px · \(frame.bits) 位灰度\(frame.isRotated ? " · 旋转 \(frame.formattedTotalRotation)" : "")")
+                Text(
+                    frame.isRotated
+                        ? L10n.fmt(
+                            "%@ · %lld × %lld px · %lld 位灰度 · 旋转 %@",
+                            frame.formatLabel,
+                            frame.displayWidth,
+                            frame.displayHeight,
+                            frame.bits,
+                            frame.formattedTotalRotation
+                        )
+                        : L10n.fmt(
+                            "%@ · %lld × %lld px · %lld 位灰度",
+                            frame.formatLabel,
+                            frame.displayWidth,
+                            frame.displayHeight,
+                            frame.bits
+                        )
+                )
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -230,7 +268,7 @@ private struct HoverReadoutFooterView: View {
 
     var body: some View {
         if let hover = hoverStore.readout {
-            Text("(\(hover.x), \(hover.y)) 灰度 \(hover.raw)")
+            Text(L10n.fmt("(%lld, %lld) 灰度 %lld", hover.x, hover.y, Int(hover.raw)))
                 .foregroundStyle(.primary)
                 .fixedSize()
         }
@@ -241,41 +279,51 @@ private struct HoverReadoutFooterView: View {
 /// with an accessibility toggle action for VoiceOver and keyboard users.
 private struct CompareOriginalButton: View {
     @Binding var isComparing: Bool
+    var compact: Bool = false
 
     var body: some View {
-        Label("按住原图", systemImage: "eye")
-            .font(.callout.weight(.medium))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(
-                Capsule().fill(isComparing ? Color.accentColor : Color.secondary.opacity(0.14))
-            )
-            .foregroundStyle(isComparing ? .white : .primary)
-            .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if !isComparing { isComparing = true }
-                    }
-                    .onEnded { _ in
-                        isComparing = false
-                    }
-            )
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-                isComparing = false
+        Group {
+            if compact {
+                Image(systemName: "eye")
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+            } else {
+                Label(L10n.tr("按住原图"), systemImage: "eye")
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
             }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                isComparing = false
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("对比原图")
-            .accessibilityValue(isComparing ? "正在显示原图" : "当前显示调整后图像")
-            .accessibilityHint("激活可切换显示导入时的原始图像或当前调整后图像")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction {
-                isComparing.toggle()
-            }
-            .help("按住查看导入时的原始显示效果，松开恢复")
+        }
+        .background(
+            Capsule().fill(isComparing ? Color.accentColor : Color.secondary.opacity(0.14))
+        )
+        .foregroundStyle(isComparing ? .white : .primary)
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if !isComparing { isComparing = true }
+                }
+                .onEnded { _ in
+                    isComparing = false
+                }
+        )
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            isComparing = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            isComparing = false
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.tr("对比原图"))
+        .accessibilityValue(isComparing ? L10n.tr("正在显示原图") : L10n.tr("当前显示调整后图像"))
+        .accessibilityHint(L10n.tr("激活可切换显示导入时的原始图像或当前调整后图像"))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            isComparing.toggle()
+        }
+        .help(L10n.tr("按住查看导入时的原始显示效果，松开恢复"))
     }
 }
 
@@ -549,11 +597,13 @@ private struct BlotStageView: View {
                 StageInputCapture(
                     isRotateToolActive: state.activeTool == .rotate && !state.isComparingOriginal && !state.isBusy,
                     onScrollZoom: { deltaY, point in
+                        guard !state.isBusy else { return }
                         let clamped = min(120, max(-120, deltaY))
                         let factor = CGFloat(exp(-clamped * 0.003))
                         state.zoomAround(factor: factor, anchor: point, viewportSize: viewport)
                     },
                     onMagnify: { magnification, point in
+                        guard !state.isBusy else { return }
                         let factor = max(0.5, min(2.0, 1.0 + magnification))
                         state.zoomAround(factor: factor, anchor: point, viewportSize: viewport)
                     },
@@ -705,7 +755,7 @@ private struct BlotStageView: View {
                         active = true
                     }
                     .onChanged { value in
-                        guard !state.isComparingOriginal else { return }
+                        guard !state.isComparingOriginal && !state.isBusy else { return }
                         if activeDrag == nil {
                             stageFocused = true
                             startDrag(at: value.startLocation, imageRect: imageRect, scale: scale)
@@ -732,6 +782,7 @@ private struct BlotStageView: View {
             .focused($stageFocused)
             .focusEffectDisabled()
             .onKeyPress(phases: .down) { press in
+                guard !state.isComparingOriginal && !state.isBusy else { return .ignored }
                 if state.activeTool == .rotate {
                     let step: Double = press.modifiers.contains(.option)
                         ? 5.0

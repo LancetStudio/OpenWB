@@ -53,11 +53,11 @@ enum RasterCodec {
     }
 
     private static func checkSize(_ w: Int, _ h: Int, remaining: Int = maxPixels) throws -> Int {
-        guard w > 0, h > 0 else { throw WBError.invalidData("图像尺寸无效。") }
-        guard w <= 65_536, h <= 65_536 else { throw WBError.limitExceeded("图像尺寸超过 65536 像素限制。") }
+        guard w > 0, h > 0 else { throw WBError.invalidData(L10n.tr("图像尺寸无效。")) }
+        guard w <= 65_536, h <= 65_536 else { throw WBError.limitExceeded(L10n.tr("图像尺寸超过 65536 像素限制。")) }
         let (pixels, overflow) = w.multipliedReportingOverflow(by: h)
         guard !overflow, pixels <= remaining else {
-            throw WBError.limitExceeded("图像尺寸或总像素数过大，请拆分后再导入。")
+            throw WBError.limitExceeded(L10n.tr("图像尺寸或总像素数过大，请拆分后再导入。"))
         }
         return pixels
     }
@@ -74,18 +74,18 @@ enum RasterCodec {
             try src.withUnsafeBytes { inBuf in
                 let inp = inBuf.bindMemory(to: UInt8.self)
                 while j < expected {
-                    guard i < count else { throw WBError.invalidData("TIFF PackBits 数据不完整。") }
+                    guard i < count else { throw WBError.invalidData(L10n.tr("TIFF PackBits 数据不完整。")) }
                     let code = Int(inp[i])
                     i += 1
                     if code == 128 { continue }
                     let len = code < 128 ? (code + 1) : (257 - code)
-                    guard j + len <= expected else { throw WBError.invalidData("TIFF PackBits 解压越界。") }
+                    guard j + len <= expected else { throw WBError.invalidData(L10n.tr("TIFF PackBits 解压越界。")) }
                     if code < 128 {
-                        guard i + len <= count else { throw WBError.invalidData("TIFF PackBits 字面段越界。") }
+                        guard i + len <= count else { throw WBError.invalidData(L10n.tr("TIFF PackBits 字面段越界。")) }
                         for k in 0..<len { dst[j + k] = inp[i + k] }
                         i += len
                     } else {
-                        guard i < count else { throw WBError.invalidData("TIFF PackBits 重复字节缺失。") }
+                        guard i < count else { throw WBError.invalidData(L10n.tr("TIFF PackBits 重复字节缺失。")) }
                         let val = inp[i]
                         i += 1
                         for k in 0..<len { dst[j + k] = val }
@@ -119,7 +119,7 @@ enum RasterCodec {
                 let inp = inBuf.bindMemory(to: UInt8.self)
                 while true {
                     while available < width {
-                        guard i < count else { throw WBError.invalidData("TIFF LZW 码流意外结束。") }
+                        guard i < count else { throw WBError.invalidData(L10n.tr("TIFF LZW 码流意外结束。")) }
                         bitBuffer = (bitBuffer << 8) | UInt32(inp[i])
                         i += 1
                         available += 8
@@ -134,7 +134,7 @@ enum RasterCodec {
                         continue
                     }
                     guard code < nextCode || (code == nextCode && prevCode >= 0) else {
-                        throw WBError.invalidData("TIFF LZW 字典索引越界。")
+                        throw WBError.invalidData(L10n.tr("TIFF LZW 字典索引越界。"))
                     }
                     var cur = code
                     var top = 0
@@ -144,12 +144,12 @@ enum RasterCodec {
                         cur = prevCode
                     }
                     while cur >= 258 {
-                        guard top < 4096 else { throw WBError.invalidData("TIFF LZW 栈溢出。") }
+                        guard top < 4096 else { throw WBError.invalidData(L10n.tr("TIFF LZW 栈溢出。")) }
                         stack[top] = suffix[cur]
                         top += 1
                         cur = Int(prefix[cur])
                     }
-                    guard j + top < expected else { throw WBError.invalidData("TIFF LZW 解压超出块尺寸。") }
+                    guard j + top < expected else { throw WBError.invalidData(L10n.tr("TIFF LZW 解压超出块尺寸。")) }
                     firstByte = UInt8(cur)
                     dst[j] = firstByte
                     j += 1
@@ -170,7 +170,7 @@ enum RasterCodec {
                 }
             }
         }
-        guard j == expected else { throw WBError.invalidData("TIFF LZW 解压字节数不符。") }
+        guard j == expected else { throw WBError.invalidData(L10n.tr("TIFF LZW 解压字节数不符。")) }
         return out
     }
 
@@ -203,9 +203,9 @@ enum RasterCodec {
     // MARK: - TIFF Decode / Encode
 
     static func decodeTIFF(_ src: Data) throws -> [DecodedRasterPage] {
-        guard src.count >= 8 else { throw WBError.invalidData("无法识别 TIFF 文件头。") }
+        guard src.count >= 8 else { throw WBError.invalidData(L10n.tr("无法识别 TIFF 文件头。")) }
         let b0 = src[0], b1 = src[1]
-        guard b0 == b1 && (b0 == 73 || b0 == 77) else { throw WBError.invalidData("无法识别 TIFF 文件头。") }
+        guard b0 == b1 && (b0 == 73 || b0 == 77) else { throw WBError.invalidData(L10n.tr("无法识别 TIFF 文件头。")) }
         let littleEndian = (b0 == 73)
         @inline(__always) func u16(_ p: Int) -> Int {
             Int(littleEndian ? src.readUInt16LE(at: p) : src.readUInt16BE(at: p))
@@ -214,8 +214,8 @@ enum RasterCodec {
             Int(littleEndian ? src.readUInt32LE(at: p) : src.readUInt32BE(at: p))
         }
         let magic = u16(2)
-        if magic == 43 { throw WBError.unsupported("暂不支持 BigTIFF，请另存为标准 TIFF。") }
-        guard magic == 42 else { throw WBError.invalidData("无法识别 TIFF 文件头。") }
+        if magic == 43 { throw WBError.unsupported(L10n.tr("暂不支持 BigTIFF，请另存为标准 TIFF。")) }
+        guard magic == 42 else { throw WBError.invalidData(L10n.tr("无法识别 TIFF 文件头。")) }
 
         var pages: [DecodedRasterPage] = []
         var seenOffsets = Set<Int>()
@@ -231,15 +231,15 @@ enum RasterCodec {
             var scanPages = 0
             while scanOffset != 0 {
                 guard !scanSeen.contains(scanOffset), scanOffset >= 8, scanOffset + 2 <= src.count else {
-                    throw WBError.invalidData("TIFF 页面目录无效。")
+                    throw WBError.invalidData(L10n.tr("TIFF 页面目录无效。"))
                 }
-                guard scanPages < 512 else { throw WBError.limitExceeded("TIFF 页数过多，请拆分后再导入。") }
+                guard scanPages < 512 else { throw WBError.limitExceeded(L10n.tr("TIFF 页数过多，请拆分后再导入。")) }
                 scanSeen.insert(scanOffset)
                 scanPages += 1
                 let count = u16(scanOffset)
                 let tableEnd = scanOffset + 2 + count * 12
                 guard count <= 4096, tableEnd + 4 <= src.count else {
-                    throw WBError.invalidData("TIFF 目录项超出文件范围。")
+                    throw WBError.invalidData(L10n.tr("TIFF 目录项超出文件范围。"))
                 }
                 reservedRanges.append(scanOffset..<(tableEnd + 4))
                 for idx in 0..<count {
@@ -292,15 +292,15 @@ enum RasterCodec {
 
         while offset != 0 {
             guard !seenOffsets.contains(offset), offset >= 8, offset + 2 <= src.count else {
-                throw WBError.invalidData("TIFF 页面目录无效。")
+                throw WBError.invalidData(L10n.tr("TIFF 页面目录无效。"))
             }
-            guard pages.count < 512 else { throw WBError.limitExceeded("TIFF 页数过多，请拆分后再导入。") }
+            guard pages.count < 512 else { throw WBError.limitExceeded(L10n.tr("TIFF 页数过多，请拆分后再导入。")) }
             seenOffsets.insert(offset)
 
             let entryCount = u16(offset)
             let end = offset + 2 + entryCount * 12
             guard entryCount <= 4096, end + 4 <= src.count else {
-                throw WBError.invalidData("TIFF 目录项超出文件范围。")
+                throw WBError.invalidData(L10n.tr("TIFF 目录项超出文件范围。"))
             }
             var fields: [Int: Int] = [:]
             fields.reserveCapacity(entryCount)
@@ -316,11 +316,11 @@ enum RasterCodec {
                 let len = u32(p + 4)
                 let step = type == 1 ? 1 : (type == 3 ? 2 : (type == 4 ? 4 : 0))
                 guard step > 0, len > 0, len <= limit else {
-                    throw WBError.invalidData("TIFF 图像参数无效（Tag \(tag)）。")
+                    throw WBError.invalidData(L10n.fmt("TIFF 图像参数无效（Tag %lld）。", tag))
                 }
                 let start = (len * step <= 4) ? (p + 8) : u32(p + 8)
                 guard start >= 0, start + len * step <= src.count else {
-                    throw WBError.invalidData("TIFF 参数偏移越界。")
+                    throw WBError.invalidData(L10n.tr("TIFF 参数偏移越界。"))
                 }
                 var arr = [Int](repeating: 0, count: len)
                 for k in 0..<len {
@@ -333,7 +333,7 @@ enum RasterCodec {
             func one(_ tag: Int, default fallback: Int? = nil) throws -> Int {
                 if let vals = try readField(tag, limit: 1), let first = vals.first { return first }
                 if let fallback { return fallback }
-                throw WBError.invalidData("TIFF 缺少必要标签 \(tag)。")
+                throw WBError.invalidData(L10n.fmt("TIFF 缺少必要标签 %lld。", tag))
             }
 
             let w = try one(256)
@@ -347,11 +347,11 @@ enum RasterCodec {
             let isPalette = (photo == 3)
             let baseSamples = isColor ? 3 : 1
             guard (0...3).contains(photo) && (samples == baseSamples || samples == baseSamples + 1) else {
-                throw WBError.unsupported("仅支持灰度、RGB 或调色板 TIFF，请先转换图像颜色模式。")
+                throw WBError.unsupported(L10n.tr("仅支持灰度、RGB 或调色板 TIFF，请先转换图像颜色模式。"))
             }
             let alphaKind = samples > baseSamples ? (try readField(338, limit: samples)?.first ?? 0) : 0
             guard alphaKind <= 2 && !(isPalette && samples != 1) else {
-                throw WBError.unsupported("暂不支持该 TIFF 附加通道。")
+                throw WBError.unsupported(L10n.tr("暂不支持该 TIFF 附加通道。"))
             }
 
             let depths = try readField(258, limit: samples) ?? [1]
@@ -360,17 +360,17 @@ enum RasterCodec {
                   depths.allSatisfy({ $0 == depth }),
                   (depth == 8 || depth == 16 || (samples == 1 && (depth == 1 || depth == 2 || depth == 4)))
             else {
-                throw WBError.unsupported("请使用 8 位或 16 位无符号整数 TIFF。")
+                throw WBError.unsupported(L10n.tr("请使用 8 位或 16 位无符号整数 TIFF。"))
             }
             let sampleFormats = try readField(339, limit: samples) ?? [1]
             guard sampleFormats.allSatisfy({ $0 == 1 }) else {
-                throw WBError.unsupported("暂不支持有符号或浮点 TIFF，请转换为无符号整数。")
+                throw WBError.unsupported(L10n.tr("暂不支持有符号或浮点 TIFF，请转换为无符号整数。"))
             }
 
             let maxSample = (1 << depth) - 1
             let cmap = isPalette ? (try readField(320, limit: 3 * (maxSample + 1))) : nil
             guard !isPalette || cmap?.count == 3 * (maxSample + 1) else {
-                throw WBError.invalidData("TIFF 调色板不完整。")
+                throw WBError.invalidData(L10n.tr("TIFF 调色板不完整。"))
             }
 
             let compression = try one(259, default: 1)
@@ -380,20 +380,20 @@ enum RasterCodec {
             let separate = (layout == 2)
             let fillOrder = try one(266, default: 1)
             guard [1, 5, 8, 32946, 32773].contains(compression) else {
-                throw WBError.unsupported("不支持该 TIFF 压缩方式，请另存为无压缩、LZW、Deflate 或 PackBits。")
+                throw WBError.unsupported(L10n.tr("不支持该 TIFF 压缩方式，请另存为无压缩、LZW、Deflate 或 PackBits。"))
             }
             guard (predictor == 1 || (predictor == 2 && depth >= 8)),
                   fillOrder == 1,
                   (layout == 1 || separate),
                   (1...8).contains(orientation)
             else {
-                throw WBError.unsupported("不支持该 TIFF 编码方式。")
+                throw WBError.unsupported(L10n.tr("不支持该 TIFF 编码方式。"))
             }
 
             let tiled = fields[324] != nil
             let bw = tiled ? try one(322) : w
             let bh = tiled ? try one(323) : min(h, try one(278, default: h))
-            guard bw > 0, bh > 0 else { throw WBError.invalidData("TIFF 分块尺寸无效。") }
+            guard bw > 0, bh > 0 else { throw WBError.invalidData(L10n.tr("TIFF 分块尺寸无效。")) }
 
             let cols = (w + bw - 1) / bw
             let rowsBlocks = (h + bh - 1) / bh
@@ -411,7 +411,7 @@ enum RasterCodec {
                   tileBytes <= maxBlockBytes,
                   allTileBytes <= 4 * maxBlockBytes
             else {
-                throw WBError.limitExceeded("TIFF 图像分块过大或过多。")
+                throw WBError.limitExceeded(L10n.tr("TIFF 图像分块过大或过多。"))
             }
 
             let offsets = try readField(tiled ? 324 : 273, limit: totalBlocks)
@@ -419,7 +419,7 @@ enum RasterCodec {
             guard let offsets, offsets.count == totalBlocks,
                   (lengths != nil ? lengths!.count == totalBlocks : compression == 1)
             else {
-                throw WBError.invalidData("TIFF 分块信息不完整。")
+                throw WBError.invalidData(L10n.tr("TIFF 分块信息不完整。"))
             }
 
             var pixels = [UInt16](repeating: 0, count: pixelCount)
@@ -437,11 +437,11 @@ enum RasterCodec {
                     let start = offsets[k]
                     let len = lengths?[k] ?? expectedBytes
                     guard start >= 8, len > 0, start <= src.count - len else {
-                        throw WBError.invalidData("TIFF 图像分块已损坏。")
+                        throw WBError.invalidData(L10n.tr("TIFF 图像分块已损坏。"))
                     }
                     let blockRange = start..<(start + len)
                     if overlapsReserved(blockRange) {
-                        throw WBError.invalidData("TIFF 图像分块偏移与目录元数据重叠，文件已损坏。")
+                        throw WBError.invalidData(L10n.tr("TIFF 图像分块偏移与目录元数据重叠，文件已损坏。"))
                     }
                     pageBlockRanges.append(blockRange)
                 }
@@ -449,7 +449,7 @@ enum RasterCodec {
             pageBlockRanges.sort { $0.lowerBound < $1.lowerBound }
             for i in 1..<pageBlockRanges.count {
                 if pageBlockRanges[i].lowerBound < pageBlockRanges[i - 1].upperBound {
-                    throw WBError.invalidData("TIFF 图像分块偏移相互重叠，文件已损坏。")
+                    throw WBError.invalidData(L10n.tr("TIFF 图像分块偏移相互重叠，文件已损坏。"))
                 }
             }
 
@@ -470,7 +470,7 @@ enum RasterCodec {
                     let payload = src.subdata(in: blockRange)
                     switch compression {
                     case 1:
-                        guard len >= expectedBytes else { throw WBError.invalidData("TIFF 未压缩分块过短。") }
+                        guard len >= expectedBytes else { throw WBError.invalidData(L10n.tr("TIFF 未压缩分块过短。")) }
                         planeDatas.append(payload)
                     case 5:
                         planeDatas.append(try decodeLZW(payload, expected: expectedBytes))
@@ -547,7 +547,7 @@ enum RasterCodec {
             let imageDesc = descField.value ?? ""
             let imageDescLower = imageDesc.lowercased()
             if imageDescLower.contains("open wb simulation") || imageDescLower.contains("magic wb simulation") {
-                throw WBError.invalidData("这是旧版绘图预览，无法作为曝光图导入。")
+                throw WBError.invalidData(L10n.tr("这是旧版绘图预览，无法作为曝光图导入。"))
             }
             let isDerivedTIFF = descField.unreadable
                 || imageDescLower.contains("open wb derived")
@@ -559,14 +559,14 @@ enum RasterCodec {
                 height: oriented.height,
                 pixels: oriented.pixels,
                 bits: isPalette ? 16 : max(8, depth),
-                label: "第 \(pages.count + 1) 页",
+                label: L10n.fmt("第 %lld 页", pages.count + 1),
                 windowRange: imageDesc.caseInsensitiveCompare(displayTIFFDescription) == .orderedSame ? (0, 65_535) : nil,
                 isDerived: isDerivedTIFF,
                 isNativeGray16: depth == 16 && samples == 1 && photo == 1
             ))
         }
 
-        guard !pages.isEmpty else { throw WBError.invalidData("TIFF 中未找到图像。") }
+        guard !pages.isEmpty else { throw WBError.invalidData(L10n.tr("TIFF 中未找到图像。")) }
         return pages
     }
 
@@ -576,7 +576,7 @@ enum RasterCodec {
     ) throws -> Data {
         let count = try checkSize(w, h, remaining: maxGrayPixels)
         guard pixels.count == count, bits == 8 || bits == 16 else {
-            throw WBError.invalidData("导出 TIFF 时像素数据或位深无效。")
+            throw WBError.invalidData(L10n.tr("导出 TIFF 时像素数据或位深无效。"))
         }
         let byteCount = count * (bits / 8)
         let descBytes = Data(((displayBaked ? displayTIFFDescription : "Open WB DERIVED") + "\0").utf8)
@@ -684,7 +684,7 @@ enum RasterCodec {
               src.readUInt32BE(at: 8) == 13,
               src.readUInt32BE(at: 12) == 0x4948_4452
         else {
-            throw WBError.invalidData("PNG 文件头无效。")
+            throw WBError.invalidData(L10n.tr("PNG 文件头无效。"))
         }
 
         let w = Int(src.readUInt32BE(at: 16))
@@ -704,7 +704,7 @@ enum RasterCodec {
               filterMethod == 0,
               interlace <= 1
         else {
-            throw WBError.unsupported("暂不支持该 PNG 编码方式。")
+            throw WBError.unsupported(L10n.tr("暂不支持该 PNG 编码方式。"))
         }
 
         var idat = Data()
@@ -720,27 +720,27 @@ enum RasterCodec {
             let len = Int(src.readUInt32BE(at: pos))
             let start = pos + 8
             let end = start + len
-            guard end + 4 <= src.count else { throw WBError.invalidData("PNG 数据块截断。") }
+            guard end + 4 <= src.count else { throw WBError.invalidData(L10n.tr("PNG 数据块截断。")) }
             let typeData = src.subdata(in: (pos + 4)..<start)
             let crcRange = (pos + 4)..<end
             guard ZlibCodec.crc32(src.subdata(in: crcRange)) == src.readUInt32BE(at: end) else {
-                throw WBError.invalidData("PNG 校验失败，数据可能已损坏。")
+                throw WBError.invalidData(L10n.tr("PNG 校验失败，数据可能已损坏。"))
             }
             let tag = String(decoding: typeData, as: UTF8.self)
             if tag == "IDAT" {
                 idatChunks += 1
                 guard idatChunks < 65_536, idat.count + len <= maxBlockBytes else {
-                    throw WBError.limitExceeded("PNG 压缩数据过大或分块过多。")
+                    throw WBError.limitExceeded(L10n.tr("PNG 压缩数据过大或分块过多。"))
                 }
                 if len > 0 { idat.append(src.subdata(in: start..<end)) }
             } else if tag == "IEND" {
-                guard len == 0 else { throw WBError.invalidData("PNG 结束块无效。") }
+                guard len == 0 else { throw WBError.invalidData(L10n.tr("PNG 结束块无效。")) }
                 ended = true
                 break
             } else if tag == "eXIf", orientation == nil {
                 orientation = pngOrientation(src, start: start, end: end)
                 if rejectExifOrientation, let o = orientation, o != 1 {
-                    throw WBError.verificationFailed("旧项目中的 FCZ 曝光图包含 EXIF 方向信息，无法安全复用旧标注，请重新导入原始 FCZ 并核对标注。")
+                    throw WBError.verificationFailed(L10n.tr("旧项目中的 FCZ 曝光图包含 EXIF 方向信息，无法安全复用旧标注，请重新导入原始 FCZ 并核对标注。"))
                 }
             } else if tag == "tEXt" && len < 64 {
                 let note = String(decoding: src.subdata(in: start..<end), as: UTF8.self)
@@ -748,7 +748,7 @@ enum RasterCodec {
                     derived = true
                 }
                 if note == "Description\0Open WB SIMULATION" || note == "Description\0Magic WB SIMULATION" {
-                    throw WBError.invalidData("这是旧版绘图预览，无法作为曝光图导入。")
+                    throw WBError.invalidData(L10n.tr("这是旧版绘图预览，无法作为曝光图导入。"))
                 }
                 let windowPrefix: String? = note.hasPrefix("Open WB Window\0")
                     ? "Open WB Window\0"
@@ -763,7 +763,7 @@ enum RasterCodec {
                     }
                 }
             } else if tag == "tRNS" && !systemDecode {
-                guard colorType < 4, len == channels * 2 else { throw WBError.invalidData("PNG 透明块长度无效。") }
+                guard colorType < 4, len == channels * 2 else { throw WBError.invalidData(L10n.tr("PNG 透明块长度无效。")) }
                 var t = [Int](repeating: 0, count: channels)
                 for k in 0..<channels {
                     t[k] = Int(src.readUInt16BE(at: start + k * 2))
@@ -771,13 +771,13 @@ enum RasterCodec {
                 transparent = t
             } else if (src[pos + 4] & 32) == 0 {
                 guard (pos == 8 && tag == "IHDR") || tag == "PLTE" else {
-                    throw WBError.unsupported("PNG 包含不支持的关键数据块 \(tag)。")
+                    throw WBError.unsupported(L10n.fmt("PNG 包含不支持的关键数据块 %@。", tag))
                 }
             }
             pos = end + 4
         }
 
-        guard ended, !idat.isEmpty else { throw WBError.invalidData("PNG 数据不完整。") }
+        guard ended, !idat.isEmpty else { throw WBError.invalidData(L10n.tr("PNG 数据不完整。")) }
         if systemDecode {
             var page = try decodeViaImageIO(src, orientation: orientation)
             page.isDerived = derived
@@ -812,7 +812,7 @@ enum RasterCodec {
                 while y < h {
                     let filter = Int(bytes[cursor])
                     cursor += 1
-                    guard filter <= 4 else { throw WBError.invalidData("PNG 行滤波方式无效。") }
+                    guard filter <= 4 else { throw WBError.invalidData(L10n.tr("PNG 行滤波方式无效。")) }
                     if filter != 0 {
                         for i in 0..<rowBytes {
                             let q = cursor + i
@@ -869,7 +869,7 @@ enum RasterCodec {
             height: oriented.height,
             pixels: oriented.pixels,
             bits: bits,
-            label: "第 1 页",
+            label: L10n.fmt("第 %lld 页", 1),
             windowRange: pngWindow,
             isDerived: derived,
             isNativeGray16: bits == 16 && colorType == 0 && transparent == nil
@@ -886,7 +886,7 @@ enum RasterCodec {
     ) throws -> Data {
         let count = try checkSize(w, h, remaining: maxGrayPixels)
         guard pixels.count == count, bits == 8 || bits == 16 else {
-            throw WBError.invalidData("导出 PNG 时像素数据或位深无效。")
+            throw WBError.invalidData(L10n.tr("导出 PNG 时像素数据或位深无效。"))
         }
 
         // Sub filter (type 1) operates bytewise on big-endian samples.
@@ -962,7 +962,7 @@ enum RasterCodec {
               src.readUInt32BE(at: 8) == 13,
               src.readUInt32BE(at: 12) == 0x4948_4452
         else {
-            throw WBError.invalidData("导出 PNG 标记校验失败。")
+            throw WBError.invalidData(L10n.tr("导出 PNG 标记校验失败。"))
         }
         let payload = Data("Description\0Open WB DERIVED".utf8)
         let typeBytes = Data("tEXt".utf8)
@@ -982,7 +982,7 @@ enum RasterCodec {
     // MARK: - General Bitmap (JPEG / BMP / WebP / Indexed PNG)
 
     static func decodeBitmap(_ src: Data) throws -> DecodedRasterPage {
-        guard src.count >= 12 else { throw WBError.invalidData("图像文件过短。") }
+        guard src.count >= 12 else { throw WBError.invalidData(L10n.tr("图像文件过短。")) }
         if src.readUInt32BE(at: 0) == 0x8950_4E47 && src.readUInt32BE(at: 4) == 0x0D0A_1A0A {
             return try decodePNG(src)
         }
@@ -991,7 +991,7 @@ enum RasterCodec {
         let isWebP = src.readUInt32BE(at: 0) == 0x5249_4646 && src.readUInt32BE(at: 8) == 0x5745_4250
         let isGIF = src.readUInt32BE(at: 0) == 0x4749_4638
         guard isJPEG || isBMP || isWebP || isGIF else {
-            throw WBError.unsupported("无法识别此图像，请选择 TIFF、PNG、JPEG、WebP 或 BMP 文件。")
+            throw WBError.unsupported(L10n.tr("无法识别此图像，请选择 TIFF、PNG、JPEG、WebP 或 BMP 文件。"))
         }
         return try decodeViaImageIO(src)
     }
@@ -1006,7 +1006,7 @@ enum RasterCodec {
         guard let source = CGImageSourceCreateWithData(src as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else {
-            throw WBError.invalidData("系统无法解码此图像，文件可能已损坏。")
+            throw WBError.invalidData(L10n.tr("系统无法解码此图像，文件可能已损坏。"))
         }
         let w = cg.width
         let h = cg.height
@@ -1028,7 +1028,7 @@ enum RasterCodec {
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
-        guard ok else { throw WBError.invalidData("无法分配图像解码缓冲区。") }
+        guard ok else { throw WBError.invalidData(L10n.tr("无法分配图像解码缓冲区。")) }
 
         var pixels = [UInt16](repeating: 0, count: pixelCount)
         for i in 0..<pixelCount {
@@ -1038,7 +1038,7 @@ enum RasterCodec {
         }
         let oriented = applyOrientation(width: w, height: h, pixels: pixels, orientation: orientation ?? imageOrientation(source))
         return DecodedRasterPage(
-            width: oriented.width, height: oriented.height, pixels: oriented.pixels, bits: 8, label: "第 1 页"
+            width: oriented.width, height: oriented.height, pixels: oriented.pixels, bits: 8, label: L10n.fmt("第 %lld 页", 1)
         )
     }
 }

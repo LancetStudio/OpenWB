@@ -59,7 +59,7 @@ enum ZlibCodec {
         rawDeflate: Bool
     ) throws -> Data {
         let cap = min(expectedSize ?? maxOutputSize, maxOutputSize)
-        guard cap >= 0 else { throw WBError.limitExceeded("解压尺寸无效。") }
+        guard cap >= 0 else { throw WBError.limitExceeded(L10n.tr("解压尺寸无效。")) }
         if cap == 0 {
             if input.isEmpty { return Data() }
         }
@@ -68,7 +68,7 @@ enum ZlibCodec {
         let windowBits: Int32 = rawDeflate ? -MAX_WBITS : MAX_WBITS
         let initStatus = inflateInit2_(&stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
         guard initStatus == Z_OK else {
-            throw WBError.invalidData("无法初始化压缩流解码器。")
+            throw WBError.invalidData(L10n.tr("无法初始化压缩流解码器。"))
         }
         defer { inflateEnd(&stream) }
 
@@ -81,7 +81,7 @@ enum ZlibCodec {
         try input.withUnsafeBytes { rawIn in
             guard let baseIn = rawIn.bindMemory(to: Bytef.self).baseAddress else {
                 if expectedSize == 0 { return }
-                throw WBError.invalidData("压缩数据为空。")
+                throw WBError.invalidData(L10n.tr("压缩数据为空。"))
             }
             var inOffset = 0
             let totalIn = rawIn.count
@@ -109,7 +109,7 @@ enum ZlibCodec {
                 }
 
                 if status == Z_BUF_ERROR - 100 {
-                    throw WBError.limitExceeded("解压数据超过预期长度上限。")
+                    throw WBError.limitExceeded(L10n.tr("解压数据超过预期长度上限。"))
                 }
                 if status == Z_STREAM_END {
                     break
@@ -120,12 +120,12 @@ enum ZlibCodec {
                 if status == Z_BUF_ERROR && inOffset < totalIn {
                     continue
                 }
-                throw WBError.invalidData("压缩数据损坏或校验失败。")
+                throw WBError.invalidData(L10n.tr("压缩数据损坏或校验失败。"))
             }
         }
 
         if let expectedSize, output.count != expectedSize {
-            throw WBError.invalidData("解压后的图像或文件长度与声明不符。")
+            throw WBError.invalidData(L10n.tr("解压后的图像或文件长度与声明不符。"))
         }
         return output
     }
@@ -145,7 +145,7 @@ enum ZlibCodec {
             Int32(MemoryLayout<z_stream>.size)
         )
         guard initStatus == Z_OK else {
-            throw WBError.invalidData("无法初始化压缩编码器。")
+            throw WBError.invalidData(L10n.tr("无法初始化压缩编码器。"))
         }
         defer { deflateEnd(&stream) }
 
@@ -181,7 +181,7 @@ enum ZlibCodec {
                     break
                 }
                 if status != Z_OK && status != Z_BUF_ERROR {
-                    throw WBError.invalidData("数据压缩失败。")
+                    throw WBError.invalidData(L10n.tr("数据压缩失败。"))
                 }
             }
         }

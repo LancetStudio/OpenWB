@@ -20,7 +20,7 @@ struct ContentView: View {
                             .frame(minWidth: 212, idealWidth: 236, maxWidth: 290)
                     }
                     CanvasWorkspaceView(state: state)
-                        .frame(minWidth: 480, idealWidth: 700)
+                        .frame(minWidth: 528, idealWidth: 700)
                     if inspectorVisible {
                         WBInspectorView(state: state)
                             .frame(minWidth: 304, idealWidth: 326, maxWidth: 370)
@@ -33,68 +33,68 @@ struct ContentView: View {
                         Button {
                             sidebarVisible.toggle()
                         } label: {
-                            Label("曝光图列表", systemImage: "sidebar.left")
+                            Label(L10n.tr("曝光图列表"), systemImage: "sidebar.left")
                         }
                         .keyboardShortcut("s", modifiers: [.control, .command])
-                        .help("显示或隐藏左侧列表 (⌃⌘S)")
+                        .help(L10n.tr("显示或隐藏左侧列表 (⌃⌘S)"))
                     }
                     ToolbarItem(id: "open", placement: .navigation) {
                         Button {
                             state.presentOpenImagePanel()
                         } label: {
-                            Label("打开曝光图", systemImage: "folder.badge.plus")
+                            Label(L10n.tr("打开曝光图"), systemImage: "folder.badge.plus")
                         }
-                        .help("添加曝光图或项目 (⌘O)")
+                        .help(L10n.tr("添加曝光图或项目 (⌘O)"))
                     }
                     ToolbarItem(id: "undo") {
                         Button {
                             state.undo()
                         } label: {
-                            Label("撤销", systemImage: "arrow.uturn.backward")
+                            Label(L10n.tr("撤销"), systemImage: "arrow.uturn.backward")
                         }
                         .disabled(!state.canUndo)
-                        .help("撤销 (⌘Z)")
+                        .help(L10n.tr("撤销 (⌘Z)"))
                     }
                     ToolbarItem(id: "redo") {
                         Button {
                             state.redo()
                         } label: {
-                            Label("重做", systemImage: "arrow.uturn.forward")
+                            Label(L10n.tr("重做"), systemImage: "arrow.uturn.forward")
                         }
                         .disabled(!state.canRedo)
-                        .help("重做 (⇧⌘Z)")
+                        .help(L10n.tr("重做 (⇧⌘Z)"))
                     }
                     ToolbarItem(id: "saveCopy") {
                         Button {
                             state.saveCopy()
                         } label: {
-                            Label("保存副本", systemImage: "doc.on.doc")
+                            Label(L10n.tr("保存副本"), systemImage: "doc.on.doc")
                         }
                         .disabled(state.activeFrame == nil)
-                        .help("保存当前通道显示副本 (⇧⌘S)")
+                        .help(L10n.tr("保存当前通道显示副本 (⇧⌘S)"))
                     }
                     ToolbarItem(id: "exportMerge") {
                         Button {
                             state.presentExportSheet(isMerge: true)
                         } label: {
-                            Label("导出 Merge 图", systemImage: "square.and.arrow.up")
+                            Label(L10n.tr("导出 Merge 图"), systemImage: "square.and.arrow.up")
                         }
                         .disabled(state.activeFrame == nil)
-                        .help("导出带 Marker 与泳道标注的合并图 (⇧⌘E)")
+                        .help(L10n.tr("导出带 Marker 与泳道标注的合并图 (⇧⌘E)"))
                     }
                     ToolbarItem(id: "inspector") {
                         Button {
                             inspectorVisible.toggle()
                         } label: {
-                            Label("检查器", systemImage: "sidebar.right")
+                            Label(L10n.tr("检查器"), systemImage: "sidebar.right")
                         }
                         .keyboardShortcut("i", modifiers: [.option, .command])
-                        .help("显示或隐藏右侧检查器 (⌥⌘I)")
+                        .help(L10n.tr("显示或隐藏右侧检查器 (⌥⌘I)"))
                     }
                 }
             }
         }
-        .frame(minWidth: 1000, minHeight: 620)
+        .frame(minWidth: 1048, minHeight: 620)
         .background(.background)
         .disabled(state.isBusy)
         .overlay {
@@ -112,7 +112,7 @@ struct ContentView: View {
                     Color.black.opacity(0.22)
                     HStack(spacing: 12) {
                         ProgressView().controlSize(.small)
-                        Text(state.busyLabel.isEmpty ? "正在处理…" : state.busyLabel)
+                        Text(state.busyLabel.isEmpty ? L10n.tr("正在处理…") : state.busyLabel)
                             .font(.callout.weight(.medium))
                     }
                     .padding(.horizontal, 18)
@@ -133,13 +133,13 @@ struct ContentView: View {
             ExportSheet(state: state)
         }
         .alert(
-            "提示",
+            L10n.tr("提示"),
             isPresented: Binding(
                 get: { state.errorMessage != nil },
                 set: { if !$0 { state.errorMessage = nil } }
             )
         ) {
-            Button("确定", role: .cancel) { state.errorMessage = nil }
+            Button(L10n.tr("确定"), role: .cancel) { state.errorMessage = nil }
         } message: {
             Text(state.errorMessage ?? "")
         }
@@ -147,10 +147,14 @@ struct ContentView: View {
 
     private var subtitleText: String {
         guard let f = state.activeFrame else { return "" }
-        var parts = [f.formatLabel, "\(f.displayWidth) × \(f.displayHeight) px", "\(f.bits) 位灰度"]
-        if f.isRotated { parts.append("旋转 \(f.formattedTotalRotation)") }
-        if f.isDerived { parts.append("派生副本") }
-        if state.hasDirtyFrames { parts.append("未保存") }
+        var parts = [
+            f.formatLabel,
+            L10n.fmt("%lld × %lld px", f.displayWidth, f.displayHeight),
+            L10n.fmt("%lld 位灰度", f.bits),
+        ]
+        if f.isRotated { parts.append(L10n.fmt("旋转 %@", f.formattedTotalRotation)) }
+        if f.isDerived { parts.append(L10n.tr("派生副本")) }
+        if state.hasDirtyFrames { parts.append(L10n.tr("未保存")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -162,18 +166,18 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            BrandHeader(subtitle: "查看 Western Blot 原始曝光图，无损调节色阶、对齐 Marker 与标注泳道。")
+            BrandHeader(subtitle: L10n.tr("查看 Western Blot 原始曝光图，无损调节色阶、对齐 Marker 与标注泳道。"))
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    CapsuleAction("打开曝光图…", systemImage: "doc.badge.plus", primary: true) {
+                    CapsuleAction(L10n.tr("打开曝光图…"), systemImage: "doc.badge.plus", primary: true) {
                         state.presentOpenImagePanel()
                     }
-                    CapsuleAction("打开项目…", systemImage: "folder") {
+                    CapsuleAction(L10n.tr("打开项目…"), systemImage: "folder") {
                         state.presentOpenProjectPanel()
                     }
                 }
                 .controlSize(.large)
-                Text("拖入 FCZ、PNG、TIFF、SCN、MSCN、1SC、CLX、ZIP 或 .openwb / .magicwb 项目")
+                Text(L10n.tr("拖入 FCZ、PNG、TIFF、SCN、MSCN、1SC、CLX、ZIP 或 .openwb / .magicwb 项目"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -195,7 +199,7 @@ struct FrameSidebarView: View {
         VStack(spacing: 14) {
             VStack(spacing: 12) {
                 HStack {
-                    Text("曝光图").font(.headline)
+                    Text(L10n.tr("曝光图")).font(.headline)
                     Text("\(state.frames.count)")
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -203,18 +207,18 @@ struct FrameSidebarView: View {
                     Button {
                         state.presentOpenImagePanel()
                     } label: {
-                        Label("添加曝光图", systemImage: "plus")
+                        Label(L10n.tr("添加曝光图"), systemImage: "plus")
                             .labelStyle(.iconOnly)
                     }
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.circle)
-                    .help("添加曝光图或项目 (⌘O)")
+                    .help(L10n.tr("添加曝光图或项目 (⌘O)"))
                 }
                 HStack(spacing: 8) {
-                    CapsuleAction("打开项目") {
+                    CapsuleAction(L10n.tr("打开项目")) {
                         state.presentOpenProjectPanel()
                     }
-                    CapsuleAction("清空", role: .destructive) {
+                    CapsuleAction(L10n.tr("清空"), role: .destructive) {
                         state.clearWorkspace()
                     }
                 }
@@ -283,11 +287,11 @@ private struct FrameRowView: View {
                             .fixedSize()
                     }
                     HStack(spacing: 4) {
-                        Text("\(frame.displayWidth)×\(frame.displayHeight) · \(frame.bits)位")
+                        Text(L10n.fmt("%lld×%lld · %lld位", frame.displayWidth, frame.displayHeight, frame.bits))
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(.secondary)
                         if frame.isDerived {
-                            Text("派生")
+                            Text(L10n.tr("派生"))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.orange)
                         }
@@ -295,7 +299,7 @@ private struct FrameRowView: View {
                             Circle()
                                 .fill(Color.accentColor)
                                 .frame(width: 6, height: 6)
-                                .accessibilityLabel("有未保存更改")
+                                .accessibilityLabel(L10n.tr("有未保存更改"))
                         }
                     }
                 }
@@ -311,12 +315,12 @@ private struct FrameRowView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .contextMenu {
             if let url = frame.sourceURL {
-                Button("在访达中显示") {
+                Button(L10n.tr("在访达中显示")) {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
                 Divider()
             }
-            Button("关闭此图像", role: .destructive, action: onRemove)
+            Button(L10n.tr("关闭此图像"), role: .destructive, action: onRemove)
         }
     }
 }
@@ -335,7 +339,7 @@ struct WBInspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("检查器标签", selection: $state.inspectorTab) {
+            Picker(L10n.tr("检查器标签"), selection: $state.inspectorTab) {
                 ForEach(InspectorTab.allCases) { tab in
                     Text(tab.title).tag(tab)
                 }
@@ -369,15 +373,15 @@ struct WBInspectorView: View {
     // MARK: Levels Card (Global Non-Destructive Only)
 
     private func levelsCard(frame: WBFrame) -> some View {
-        WorkspaceCard("灰度与色阶") {
+        WorkspaceCard(L10n.tr("灰度与色阶")) {
             HistogramView(bins: frame.histogramBins, lo: frame.lo, hi: frame.hi, scale: frame.levelScale)
                 .frame(height: 84)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Text("黑场").frame(width: 44, alignment: .leading)
-                    TextField("黑场", value: loBinding(frame), format: .number)
+                    Text(L10n.tr("黑场")).frame(width: 56, alignment: .leading)
+                    TextField(L10n.tr("黑场"), value: loBinding(frame), format: .number)
                         .textFieldStyle(.roundedBorder)
                         .monospacedDigit()
                         .frame(width: 72)
@@ -398,14 +402,14 @@ struct WBInspectorView: View {
                             }
                         }
                     )
-                    .accessibilityLabel("黑场")
+                    .accessibilityLabel(L10n.tr("黑场"))
                     .accessibilityValue("\(frame.lo)")
-                    .help("按当前图像灰度分布比例调节黑场")
+                    .help(L10n.tr("按当前图像灰度分布比例调节黑场"))
                 }
 
                 HStack(spacing: 8) {
-                    Text("白场").frame(width: 44, alignment: .leading)
-                    TextField("白场", value: hiBinding(frame), format: .number)
+                    Text(L10n.tr("白场")).frame(width: 56, alignment: .leading)
+                    TextField(L10n.tr("白场"), value: hiBinding(frame), format: .number)
                         .textFieldStyle(.roundedBorder)
                         .monospacedDigit()
                         .frame(width: 72)
@@ -426,13 +430,13 @@ struct WBInspectorView: View {
                             }
                         }
                     )
-                    .accessibilityLabel("白场")
+                    .accessibilityLabel(L10n.tr("白场"))
                     .accessibilityValue("\(frame.hi)")
-                    .help("按当前图像灰度分布比例调节白场")
+                    .help(L10n.tr("按当前图像灰度分布比例调节白场"))
                 }
 
                 HStack(spacing: 8) {
-                    Text("中间调").frame(width: 44, alignment: .leading)
+                    Text(L10n.tr("中间调")).frame(width: 56, alignment: .leading)
                     Slider(
                         value: Binding(
                             get: { Double(frame.midtone) },
@@ -450,7 +454,7 @@ struct WBInspectorView: View {
                             }
                         }
                     )
-                    .accessibilityLabel("全局中间调曲线")
+                    .accessibilityLabel(L10n.tr("全局中间调曲线"))
                     Text("\(frame.midtone)%")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -458,7 +462,7 @@ struct WBInspectorView: View {
                 }
             }
 
-            SwitchRow("反相显示", isOn: Binding(
+            SwitchRow(L10n.tr("反相显示"), isOn: Binding(
                 get: { frame.displayInverted },
                 set: { newVal in
                     guard newVal != frame.displayInverted else { return }
@@ -467,11 +471,11 @@ struct WBInspectorView: View {
             ))
 
             HStack(spacing: 8) {
-                CapsuleAction("自动色阶") { state.applyAutoLevels() }
-                CapsuleAction("重置显示") { state.resetDisplay() }
+                CapsuleAction(L10n.tr("自动色阶")) { state.applyAutoLevels() }
+                CapsuleAction(L10n.tr("重置显示")) { state.resetDisplay() }
             }
 
-            Text("仅作全局无损显示映射，原始像素数据始终保持不变。")
+            Text(L10n.tr("仅作全局无损显示映射，原始像素数据始终保持不变。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -506,7 +510,7 @@ struct WBInspectorView: View {
     // MARK: Rotation Card (360° Continuous Free Rotation + Lossless 90° Quick Turns)
 
     private func rotationCard(frame: WBFrame) -> some View {
-        WorkspaceCard("图像旋转") {
+        WorkspaceCard(L10n.tr("图像旋转")) {
             HStack(spacing: 10) {
                 RotationDialView(
                     degrees: frame.rotationDegrees,
@@ -519,7 +523,7 @@ struct WBInspectorView: View {
 
                 HStack(spacing: 5) {
                     TextField(
-                        "旋转角度",
+                        L10n.tr("旋转角度"),
                         value: rotationBinding(frame),
                         format: .number.precision(.fractionLength(0...1))
                     )
@@ -530,13 +534,13 @@ struct WBInspectorView: View {
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     CapsuleAction(
-                        state.activeTool == .rotate ? "拖转中" : "画布拖转",
+                        state.activeTool == .rotate ? L10n.tr("拖转中") : L10n.tr("画布拖转"),
                         systemImage: "crop.rotate",
                         primary: state.activeTool == .rotate
                     ) {
                         state.activeTool = (state.activeTool == .rotate) ? .browse : .rotate
                     }
-                    .help("在画布上任意拖动或双指旋转图像 (⌥2)")
+                    .help(L10n.tr("在画布上任意拖动或双指旋转图像 (⌥2)"))
                 }
             }
 
@@ -603,9 +607,9 @@ struct WBInspectorView: View {
                         sliderSessionInvalidated = false
                     }
                 }
-                .accessibilityLabel("自由旋转角度")
+                .accessibilityLabel(L10n.tr("自由旋转角度"))
                 .accessibilityValue(frame.formattedTotalRotation)
-                .help("在 −180° 至 +180° 之间自由调节任意角度（按住 ⇧ 每 15° 吸附）")
+                .help(L10n.tr("在 −180° 至 +180° 之间自由调节任意角度（按住 ⇧ 每 15° 吸附）"))
 
                 HStack {
                     Text("−180°")
@@ -623,22 +627,22 @@ struct WBInspectorView: View {
             }
 
             HStack(spacing: 8) {
-                CapsuleAction("左转 90°", systemImage: "rotate.left") {
+                CapsuleAction(L10n.tr("左转 90°"), systemImage: "rotate.left") {
                     state.rotateLeft90()
                 }
-                .help("向左旋转 90° (⌘L)")
-                CapsuleAction("右转 90°", systemImage: "rotate.right") {
+                .help(L10n.tr("向左旋转 90° (⌘L)"))
+                CapsuleAction(L10n.tr("右转 90°"), systemImage: "rotate.right") {
                     state.rotateRight90()
                 }
-                .help("向右旋转 90° (⌘R)")
+                .help(L10n.tr("向右旋转 90° (⌘R)"))
             }
 
             HStack(spacing: 6) {
-                Text("当前：\(frame.formattedTotalRotation)")
+                Text(L10n.fmt("当前：%@", frame.formattedTotalRotation))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 if frame.isRotated && frame.isLosslessRotation {
-                    Text("无损转向")
+                    Text(L10n.tr("无损转向"))
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
@@ -647,7 +651,7 @@ struct WBInspectorView: View {
                 }
                 Spacer()
                 if frame.isRotated {
-                    Button("重置旋转") {
+                    Button(L10n.tr("重置旋转")) {
                         state.resetRotation()
                     }
                     .buttonStyle(.link)
@@ -672,7 +676,7 @@ struct WBInspectorView: View {
     // MARK: Marker Card
 
     private func markerCard(frame: WBFrame) -> some View {
-        WorkspaceCard("Marker 对照") {
+        WorkspaceCard(L10n.tr("Marker 对照")) {
             if let m = frame.marker {
                 HStack {
                     Text(m.name)
@@ -680,11 +684,11 @@ struct WBInspectorView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
-                    Button("替换…") { state.presentImportMarkerPanel() }
+                    Button(L10n.tr("替换…")) { state.presentImportMarkerPanel() }
                         .buttonStyle(.link)
                 }
 
-                SwitchRow("显示 Marker", isOn: Binding(
+                SwitchRow(L10n.tr("显示 Marker"), isOn: Binding(
                     get: { m.show },
                     set: { show in
                         state.mutateActive { $0.marker?.show = show }
@@ -701,19 +705,19 @@ struct WBInspectorView: View {
                 let scaleRange = min(5, maxPct * 0.05)...maxPct
                 let scaleLabel = String(format: scalePct < 5 ? "%.2f%%" : "%.0f%%", scalePct)
 
-                markerSlider("水平", value: m.x, range: -maxXBound...maxXBound, label: "\(Int(m.x.rounded())) px") { val in
+                markerSlider(L10n.tr("水平"), value: m.x, range: -maxXBound...maxXBound, label: "\(Int(m.x.rounded())) px") { val in
                     state.mutateActive(continuous: true) {
                         $0.marker?.x = val
                         $0.markerAnchor = nil
                     }
                 }
-                markerSlider("垂直", value: m.y, range: -maxYBound...maxYBound, label: "\(Int(m.y.rounded())) px") { val in
+                markerSlider(L10n.tr("垂直"), value: m.y, range: -maxYBound...maxYBound, label: "\(Int(m.y.rounded())) px") { val in
                     state.mutateActive(continuous: true) {
                         $0.marker?.y = val
                         $0.markerAnchor = nil
                     }
                 }
-                markerSlider("缩放", value: scalePct, range: scaleRange, label: scaleLabel) { pct in
+                markerSlider(L10n.tr("缩放"), value: scalePct, range: scaleRange, label: scaleLabel) { pct in
                     state.mutateActive(continuous: true) { f in
                         guard var mm = f.marker else { return }
                         let k = pct * Double(f.displayHeight) / (100.0 * Double(max(1, mm.height)))
@@ -724,19 +728,19 @@ struct WBInspectorView: View {
                         f.markerAnchor = nil
                     }
                 }
-                markerSlider("透明", value: m.alpha, range: 0...100, label: "\(Int(m.alpha.rounded()))%") { val in
+                markerSlider(L10n.tr("透明"), value: m.alpha, range: 0...100, label: "\(Int(m.alpha.rounded()))%") { val in
                     state.mutateActive(continuous: true) { $0.marker?.alpha = val }
                 }
 
                 HStack(spacing: 8) {
-                    CapsuleAction("居中重置") { state.centerMarker() }
-                    CapsuleAction("移除 Marker", role: .destructive) { state.removeMarker() }
+                    CapsuleAction(L10n.tr("居中重置")) { state.centerMarker() }
+                    CapsuleAction(L10n.tr("移除 Marker"), role: .destructive) { state.removeMarker() }
                 }
             } else {
-                Text("导入可见光或预染 Marker 照片，叠加对齐分子量刻度。")
+                Text(L10n.tr("导入可见光或预染 Marker 照片，叠加对齐分子量刻度。"))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                CapsuleAction("导入 Marker…", systemImage: "ruler") {
+                CapsuleAction(L10n.tr("导入 Marker…"), systemImage: "ruler") {
                     state.presentImportMarkerPanel()
                 }
             }
@@ -751,7 +755,7 @@ struct WBInspectorView: View {
         onChange: @escaping @Sendable @MainActor (Double) -> Void
     ) -> some View {
         HStack(spacing: 8) {
-            Text(title).frame(width: 34, alignment: .leading)
+            Text(title).frame(width: 50, alignment: .leading)
             Slider(
                 value: Binding(
                     get: { min(range.upperBound, max(range.lowerBound, value)) },
@@ -762,7 +766,7 @@ struct WBInspectorView: View {
                     if editing { state.beginContinuousEdit() } else { state.endContinuousEdit() }
                 }
             )
-            .accessibilityLabel("Marker \(title)")
+            .accessibilityLabel(L10n.fmt("Marker %@", title))
             Text(label)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -773,22 +777,22 @@ struct WBInspectorView: View {
     // MARK: Lanes Table Card
 
     private func lanesCard(frame: WBFrame) -> some View {
-        WorkspaceCard("泳道与条带表") {
+        WorkspaceCard(L10n.tr("泳道与条带表")) {
             HStack(spacing: 8) {
-                CapsuleAction("画泳道框", systemImage: "rectangle.split.3x1", primary: state.activeTool == .lane) {
+                CapsuleAction(L10n.tr("画泳道框"), systemImage: "rectangle.split.3x1", primary: state.activeTool == .lane) {
                     state.activeTool = .lane
                 }
-                CapsuleAction("清空泳道", role: .destructive) {
+                CapsuleAction(L10n.tr("清空泳道"), role: .destructive) {
                     state.clearLanes()
                 }
                 .disabled(frame.lanes.isEmpty)
             }
 
-            SwitchRow("显示泳道框", isOn: $state.showLaneBoxes)
-            SwitchRow("显示泳道编号", isOn: $state.showLaneLabels)
+            SwitchRow(L10n.tr("显示泳道框"), isOn: $state.showLaneBoxes)
+            SwitchRow(L10n.tr("显示泳道编号"), isOn: $state.showLaneLabels)
 
             if frame.lanes.isEmpty {
-                Text("切换到「泳道」模式并在画布上横向拖动即可创建泳道框。")
+                Text(L10n.tr("切换到「泳道」模式并在画布上横向拖动即可创建泳道框。"))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
@@ -797,9 +801,9 @@ struct WBInspectorView: View {
                     HStack(spacing: 6) {
                         Text("#")
                             .frame(width: 28)
-                        Text("条带名称")
+                        Text(L10n.tr("条带名称"))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Text("样本信息")
+                        Text(L10n.tr("样本信息"))
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Spacer().frame(width: 18)
                     }
@@ -807,42 +811,44 @@ struct WBInspectorView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
 
-                    ForEach(Array(frame.lanes.enumerated()), id: \.element.id) { index, lane in
-                        let selected = state.selectedLaneID == lane.id
-                        HStack(spacing: 6) {
-                            Button("\(index + 1)") {
-                                state.activeTool = .lane
-                                state.selectedLaneID = lane.id
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(selected ? .accentColor : nil)
-                            .controlSize(.small)
-                            .frame(minWidth: 28)
-
-                            TextField("条带名称", text: laneTextBinding(lane.id, .name))
-                                .textFieldStyle(.roundedBorder)
+                    LazyVStack(spacing: 8) {
+                        ForEach(Array(frame.lanes.enumerated()), id: \.element.id) { index, lane in
+                            let selected = state.selectedLaneID == lane.id
+                            HStack(spacing: 6) {
+                                Button("\(index + 1)") {
+                                    state.activeTool = .lane
+                                    state.selectedLaneID = lane.id
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(selected ? .accentColor : nil)
                                 .controlSize(.small)
-                                .focused($focusedLaneField, equals: .lane(lane.id, .name))
+                                .frame(minWidth: 28)
 
-                            TextField("样本信息", text: laneTextBinding(lane.id, .sample))
-                                .textFieldStyle(.roundedBorder)
-                                .controlSize(.small)
-                                .focused($focusedLaneField, equals: .lane(lane.id, .sample))
+                                TextField(L10n.tr("条带名称"), text: laneTextBinding(lane.id, .name))
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+                                    .focused($focusedLaneField, equals: .lane(lane.id, .name))
 
-                            Button(role: .destructive) {
-                                state.deleteLane(id: lane.id)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption.weight(.semibold))
+                                TextField(L10n.tr("样本信息"), text: laneTextBinding(lane.id, .sample))
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+                                    .focused($focusedLaneField, equals: .lane(lane.id, .sample))
+
+                                Button(role: .destructive) {
+                                    state.deleteLane(id: lane.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(L10n.fmt("删除泳道 %lld", index + 1))
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("删除泳道 \(index + 1)")
+                            .padding(6)
+                            .background(
+                                Color.accentColor.opacity(selected ? 0.10 : 0),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
                         }
-                        .padding(6)
-                        .background(
-                            Color.accentColor.opacity(selected ? 0.10 : 0),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
                     }
                 }
             }
@@ -874,20 +880,20 @@ struct WBInspectorView: View {
     // MARK: Export Card
 
     private func exportCard(frame: WBFrame) -> some View {
-        WorkspaceCard("保存与导出") {
+        WorkspaceCard(L10n.tr("保存与导出")) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    CapsuleAction("保存副本", systemImage: "doc.on.doc") {
+                    CapsuleAction(L10n.tr("保存副本"), systemImage: "doc.on.doc") {
                         state.saveCopy()
                     }
-                    CapsuleAction("保存项目", systemImage: "square.and.arrow.down") {
+                    CapsuleAction(L10n.tr("保存项目"), systemImage: "square.and.arrow.down") {
                         state.saveProject()
                     }
                 }
-                CapsuleAction("导出单图 / 格式转换…", systemImage: "arrow.down.doc") {
+                CapsuleAction(L10n.tr("导出单图 / 格式转换…"), systemImage: "arrow.down.doc") {
                     state.presentExportSheet(isMerge: false)
                 }
-                CapsuleAction("导出 Merge 合并图…", systemImage: "square.and.arrow.up", primary: true) {
+                CapsuleAction(L10n.tr("导出 Merge 合并图…"), systemImage: "square.and.arrow.up", primary: true) {
                     state.presentExportSheet(isMerge: true)
                 }
                 .controlSize(.large)
@@ -1008,9 +1014,9 @@ private struct RotationDialView: View {
         .onTapGesture(count: 2) {
             onReset()
         }
-        .accessibilityLabel("360 度旋转旋钮")
+        .accessibilityLabel(L10n.tr("360 度旋转旋钮"))
         .accessibilityValue(String(format: "%.1f°", degrees))
-        .help("拖动旋钮在 360° 内自由旋转（按住 ⇧ 每 15° 吸附，双击归零）")
+        .help(L10n.tr("拖动旋钮在 360° 内自由旋转（按住 ⇧ 每 15° 吸附，双击归零）"))
     }
 }
 
@@ -1048,7 +1054,7 @@ private struct HistogramView: View {
             ctx.fill(Path(CGRect(x: max(0, min(w - 2, loX)), y: 0, width: 2, height: h)), with: .color(.accentColor))
             ctx.fill(Path(CGRect(x: max(0, min(w - 2, hiX - 1)), y: 0, width: 2, height: h)), with: .color(.accentColor))
         }
-        .accessibilityLabel("灰度直方图，黑场 \(lo)，白场 \(hi)")
+        .accessibilityLabel(L10n.fmt("灰度直方图，黑场 %lld，白场 %lld", lo, hi))
     }
 }
 
@@ -1088,27 +1094,27 @@ struct ExportSheet: View {
 
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text(isMerge ? "导出合并图" : "导出图像与格式转换")
+                Text(isMerge ? L10n.tr("导出合并图") : L10n.tr("导出图像与格式转换"))
                     .font(.title2.bold())
                 Spacer()
                 if let frame {
                     let keepRawGeometry = state.exportOptions.format == .rawTIFF16 || state.exportOptions.format == .derivedFCZ
                     let outW = keepRawGeometry ? frame.width : frame.displayWidth
                     let outH = keepRawGeometry ? frame.height : frame.displayHeight
-                    Text("\(outW) × \(outH) px")
+                    Text(L10n.fmt("%lld × %lld px", outW, outH))
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
 
-            WorkspaceCard("导出格式") {
+            WorkspaceCard(L10n.tr("导出格式")) {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(availableFormats) { fmt in
                         let title: String = {
                             if fmt == .rawTIFF16 && !allUnmodifiedSensor {
-                                return "当前灰度 16 位 TIFF"
+                                return L10n.tr("当前灰度 16 位 TIFF")
                             }
-                            return fmt.rawValue
+                            return fmt.localizedTitle
                         }()
                         CapsuleAction(title, primary: state.exportOptions.format == fmt) {
                             state.exportOptions.format = fmt
@@ -1117,27 +1123,27 @@ struct ExportSheet: View {
                 }
 
                 if state.exportOptions.format == .derivedSCN {
-                    Toggle("将当前明暗与反相显示曲线写入 16 位 SCN 像素", isOn: $state.exportOptions.bakeDisplayIntoSCN)
+                    Toggle(L10n.tr("将当前明暗与反相显示曲线写入 16 位 SCN 像素"), isOn: $state.exportOptions.bakeDisplayIntoSCN)
                         .padding(.top, 4)
                 }
             }
 
             if isMerge {
-                WorkspaceCard("合并图层") {
-                    Toggle("叠加已显示的 Marker 对照图", isOn: $state.exportOptions.includeMarker)
+                WorkspaceCard(L10n.tr("合并图层")) {
+                    Toggle(L10n.tr("叠加已显示的 Marker 对照图"), isOn: $state.exportOptions.includeMarker)
                         .disabled(!hasMarker)
-                    Toggle("绘制泳道框", isOn: $state.exportOptions.includeLaneBoxes)
+                    Toggle(L10n.tr("绘制泳道框"), isOn: $state.exportOptions.includeLaneBoxes)
                         .disabled(!hasLanes)
-                    Toggle("附上泳道编号、条带名称与样本信息", isOn: $state.exportOptions.includeLaneLabels)
+                    Toggle(L10n.tr("附上泳道编号、条带名称与样本信息"), isOn: $state.exportOptions.includeLaneLabels)
                         .disabled(!hasLanes)
                 }
             }
 
             if let archive = frame?.archive {
-                WorkspaceCard("来源压缩包") {
+                WorkspaceCard(L10n.tr("来源压缩包")) {
                     let limit = archive.bundleLimitMessage(results: archiveFrames.count)
                     let incompatibleFCZ = state.exportOptions.format == .derivedFCZ && !archiveFrames.allSatisfy(\.canExportDerivedFCZ)
-                    Toggle("打包为新 ZIP（原样保留源压缩包中全部文件）", isOn: Binding(
+                    Toggle(L10n.tr("打包为新 ZIP（原样保留源压缩包中全部文件）"), isOn: Binding(
                         get: { state.exportOptions.bundleIntoSourceZIP },
                         set: { state.setExportBundling($0) }
                     ))
@@ -1147,7 +1153,7 @@ struct ExportSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else if incompatibleFCZ {
-                        Text("压缩包中有图像无法导出 FCZ 显示副本。请单独导出，或选择其他格式打包。")
+                        Text(L10n.tr("压缩包中有图像无法导出 FCZ 显示副本。请单独导出，或选择其他格式打包。"))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -1160,14 +1166,15 @@ struct ExportSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") {
+                Button(L10n.tr("取消")) {
                     state.showingExportSheet = false
                 }
                 .keyboardShortcut(.cancelAction)
-                Button("选择保存位置…") {
+                Button(L10n.tr("选择保存位置…")) {
                     state.executeExport()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
             .buttonBorderShape(.capsule)
             .controlSize(.large)
@@ -1183,24 +1190,24 @@ struct ExportSheet: View {
         switch state.exportOptions.format {
         case .png:
             return state.exportOptions.isMerge
-                ? "导出带显示效果、旋转与勾选标注的 PNG 合并图，并附带 OpenWB 派生标记。原文件保持不变。"
-                : "按当前全局色阶、旋转与反相效果导出 PNG，并附带 OpenWB 派生标记。原文件保持不变。"
+                ? L10n.tr("导出带显示效果、旋转与勾选标注的 PNG 合并图，并附带 OpenWB 派生标记。原文件保持不变。")
+                : L10n.tr("按当前全局色阶、旋转与反相效果导出 PNG，并附带 OpenWB 派生标记。原文件保持不变。")
         case .tiff8:
-            return "按当前全局显示范围与旋转效果导出 8 位灰度 TIFF，并附带 OpenWB 派生标记。原文件保持不变。"
+            return L10n.tr("按当前全局显示范围与旋转效果导出 8 位灰度 TIFF，并附带 OpenWB 派生标记。原文件保持不变。")
         case .tiff16:
-            return "按当前全局显示范围与旋转效果导出 16 位灰度 TIFF，并附带 OpenWB 派生标记。原文件保持不变。"
+            return L10n.tr("按当前全局显示范围与旋转效果导出 16 位灰度 TIFF，并附带 OpenWB 派生标记。原文件保持不变。")
         case .rawTIFF16:
             return allUnmodifiedSensor
-                ? "导出未经显示曲线与旋转处理的原始 16 位灰度 TIFF，不含标注与仪器元数据。"
-                : "导出当前未旋转灰度，不应用显示曲线。转换过或无法确认原始灰度的图像会标记为派生副本。"
+                ? L10n.tr("导出未经显示曲线与旋转处理的原始 16 位灰度 TIFF，不含标注与仪器元数据。")
+                : L10n.tr("导出当前未旋转灰度，不应用显示曲线。转换过或无法确认原始灰度的图像会标记为派生副本。")
         case .derivedSCN:
             return state.exportOptions.bakeDisplayIntoSCN
-                ? "生成带 OpenWB 派生标记的单通道 16 位 SCN，并将当前旋转、明暗与反相曲线写入像素。"
-                : "生成带 OpenWB 派生标记的单通道 16 位 SCN，保留当前通道灰度（含旋转，8 位图按比例扩展），不叠加标注。"
+                ? L10n.tr("生成带 OpenWB 派生标记的单通道 16 位 SCN，并将当前旋转、明暗与反相曲线写入像素。")
+                : L10n.tr("生成带 OpenWB 派生标记的单通道 16 位 SCN，保留当前通道灰度（含旋转，8 位图按比例扩展），不叠加标注。")
         case .derivedFCZ:
             return hasRotation
-                ? "保留原始传感器 PNG 与采集记录 run.xml 逐字节不变，仅更新明暗显示参数与预览图（FCZ 格式不含旋转）。"
-                : "保留原始传感器 PNG 与采集记录 run.xml 逐字节不变，仅更新分析显示参数与预览图生成 FCZ 显示副本。"
+                ? L10n.tr("保留原始传感器 PNG 与采集记录 run.xml 逐字节不变，仅更新明暗显示参数与预览图（FCZ 格式不含旋转）。")
+                : L10n.tr("保留原始传感器 PNG 与采集记录 run.xml 逐字节不变，仅更新分析显示参数与预览图生成 FCZ 显示副本。")
         }
     }
 }

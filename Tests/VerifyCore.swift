@@ -339,7 +339,75 @@ struct VerifyCore {
         try await idle()
         precondition(state.frames.isEmpty && state.activeTool == .browse && state.statusBanner == nil,
                      "Stale importMarker callback mutated cleared workspace")
-        print("PASS: project binding, unsaved changes, mid-edit save, stale generation guard, redo, Marker reset, 360° free rotation and batch export defaults")
+
+        // P1-2: Expired/locked discard dialog omits Save Project button and offers Return to Unlock + Discard
+        let unlockedCfg = AppState.discardAlertConfiguration(canWork: true, action: .quitApp)
+        precondition(unlockedCfg.allowsSave && unlockedCfg.buttons == ["保存项目…", "不保存并继续", "取消"])
+        let lockedQuitCfg = AppState.discardAlertConfiguration(canWork: false, action: .quitApp)
+        precondition(!lockedQuitCfg.allowsSave && !lockedQuitCfg.buttons.contains("保存项目…"))
+        precondition(lockedQuitCfg.buttons == ["返回解锁", "不保存并继续"])
+        let lockedCloseCfg = AppState.discardAlertConfiguration(canWork: false, action: .closeWindow)
+        precondition(!lockedCloseCfg.allowsSave && lockedCloseCfg.buttons == ["返回解锁", "不保存并继续"])
+
+        // P2-1: Reference-counted busy counter & busy guards on deleteLane / clearLanes
+        state.frames = try WBFileLoader.load(bytes: rotPng, fileName: "busy.png").frames
+        state.activeFrameID = state.frames[0].id
+        state.addLane(x0: 2, x1: 8)
+        state.addLane(x0: 10, x1: 16)
+        precondition(state.frames[0].lanes.count == 2)
+        let firstLaneID = state.frames[0].lanes[0].id
+        let b1 = state.beginBusy(label: "Task 1")
+        let b2 = state.beginBusy(label: "Task 2")
+        precondition(state.busyCount == 2 && state.isBusy && state.busyLabel == "Task 2")
+        state.deleteLane(id: firstLaneID)
+        state.clearLanes()
+        precondition(state.frames[0].lanes.count == 2, "deleteLane/clearLanes mutated lanes while busy")
+        state.endBusy(token: b2)
+        precondition(state.busyCount == 1 && state.isBusy && state.busyLabel == "Task 1")
+        state.endBusy(token: b2) // duplicate endBusy must not underflow
+        precondition(state.busyCount == 1 && state.isBusy)
+        state.endBusy(token: b1)
+        precondition(state.busyCount == 0 && !state.isBusy && state.busyLabel.isEmpty)
+        state.deleteLane(id: firstLaneID)
+        precondition(state.frames[0].lanes.count == 1)
+        state.clearLanes()
+        precondition(state.frames[0].lanes.isEmpty)
+
+        // P2-5: zoomAround uses original: isComparingOriginal so rotated fit-scale matches displayed original image
+        let rectPng = try RasterCodec.writePNG(width: 40, height: 10, pixels: Array(repeating: 30_000, count: 400), bits: 16, markDerived: false)
+        state.frames = try WBFileLoader.load(bytes: rectPng, fileName: "rect.png").frames
+        state.activeFrameID = state.frames[0].id
+        state.rotateRight90()
+        precondition(state.activeFrame?.displayWidth == 10 && state.activeFrame?.displayHeight == 40)
+        let nonSquareVP = CGSize(width: 440, height: 240)
+        state.viewportSize = nonSquareVP
+        state.resetViewportToFit()
+        state.isComparingOriginal = true
+        let origFit = state.fitScale(frame: state.frames[0], viewport: nonSquareVP, original: true)
+        let rotFit = state.fitScale(frame: state.frames[0], viewport: nonSquareVP, original: false)
+        precondition(abs(origFit - rotFit) > 1.0, "Expected distinct original vs rotated fitScale")
+        state.zoomAround(factor: 1.5, anchor: CGPoint(x: 220, y: 120), viewportSize: nonSquareVP)
+        precondition(abs(state.zoomScale - origFit * 1.5) < 1e-4, "zoomAround ignored isComparingOriginal")
+        state.isComparingOriginal = false
+
+        // P1-3 & P2-5: Non-text image actions, Undo/Redo, and saveProject resign main-window text focus
+        var resignCount = 0
+        state.endMainWindowTextEditing = { resignCount += 1 }
+        state.toggleInvert()
+        state.rotateRight90()
+        state.resetRotation()
+        state.applyAutoLevels()
+        state.undo()
+        state.redo()
+        let beforeSaveResign = resignCount
+        state.currentProjectURL = project
+        state.mustSaveAsNewProject = false
+        state.saveProject()
+        try await idle()
+        precondition(beforeSaveResign >= 6 && resignCount == beforeSaveResign + 1, "Text focus resignation missed an action")
+        state.endMainWindowTextEditing = nil
+
+        print("PASS: project binding, unsaved changes, mid-edit save, stale generation guard, redo, Marker reset, 360° free rotation, busy counter, compare-original zoom & batch export defaults")
     }
     #endif
 
@@ -1862,6 +1930,121 @@ struct VerifyCore {
                 bytes: try JSONSerialization.data(withJSONObject: dupObj),
                 remainingDecodedBytes: 50_000_000
             )) == nil, "WB-10: duplicate lane UUIDs were accepted")
+        }
+
+        // P2-4: Strict integer validation & 1...16 bit-depth bounds on frame, initial, and marker fields in .openwb
+        do {
+            var baseFrame = frame
+            baseFrame.rotationDegrees = 0
+            baseFrame.lanes = []
+            baseFrame.laneAnchor = nil
+            baseFrame.marker = WBFileLoader.makeMarker(from: baseFrame, targetWidth: baseFrame.width, targetHeight: baseFrame.height)
+            let basePacked = try WBProjectCodec.pack(frames: [baseFrame])
+
+            func expectReject(_ mutate: (inout [String: Any]) -> Void, _ label: String) throws {
+                var obj = try JSONSerialization.jsonObject(with: basePacked) as! [String: Any]
+                var arr = obj["frames"] as! [[String: Any]]
+                mutate(&arr[0])
+                obj["frames"] = arr
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                precondition((try? WBProjectCodec.unpack(bytes: data, remainingDecodedBytes: 50_000_000)) == nil,
+                             "P2-4: \(label) should be rejected")
+            }
+
+            try expectReject({ $0["bits"] = 0 }, "frame bits=0")
+            try expectReject({ $0["bits"] = 17 }, "frame bits=17")
+            try expectReject({ $0["bits"] = 64 }, "frame bits=64")
+            try expectReject({
+                var initDict = $0["initial"] as! [String: Any]
+                initDict["lo"] = 10.5
+                $0["initial"] = initDict
+            }, "fractional initial.lo")
+            try expectReject({
+                var initDict = $0["initial"] as! [String: Any]
+                initDict["hi"] = 50000.5
+                $0["initial"] = initDict
+            }, "fractional initial.hi")
+            try expectReject({
+                var md = $0["marker"] as! [String: Any]
+                md["w"] = 100.5
+                $0["marker"] = md
+            }, "fractional marker.w")
+            try expectReject({
+                var md = $0["marker"] as! [String: Any]
+                md["h"] = 40.5
+                $0["marker"] = md
+            }, "fractional marker.h")
+            try expectReject({
+                var md = $0["marker"] as! [String: Any]
+                md["bits"] = 32
+                $0["marker"] = md
+            }, "marker bits=32")
+            try expectReject({
+                var md = $0["marker"] as! [String: Any]
+                md["lo"] = 5.25
+                $0["marker"] = md
+            }, "fractional marker.lo")
+            try expectReject({
+                var md = $0["marker"] as! [String: Any]
+                md["hi"] = 60000.25
+                $0["marker"] = md
+            }, "fractional marker.hi")
+            try expectReject({
+                var md = $0["marker"] as! [String: Any]
+                md["bg"] = 1.5
+                $0["marker"] = md
+            }, "fractional marker.bg")
+        }
+
+        // Direct-downsampling renderThumbnail accuracy & orientation verification (0°, 90°, 180°, -90°, 30° + large downscale)
+        do {
+            let smallPixels: [UInt16] = [
+                1000, 12000, 24000, 36000,
+                44000, 52000, 58000, 65000,
+            ]
+            let smallPage = DecodedRasterPage(width: 4, height: 2, pixels: smallPixels, bits: 16, label: "")
+            var smallFrame = WBFileLoader.makeFrame(
+                page: smallPage, displayName: "thumb.tif", sourceName: "thumb.tif",
+                sourceURL: nil, sourceHash: nil, container: nil, archive: nil, channelIndex: 0
+            )
+            smallFrame.lo = 0
+            smallFrame.hi = 65_535
+            for deg in [0.0, 90.0, 180.0, -90.0, 30.0] {
+                smallFrame.rotationDegrees = deg
+                let full = WBDisplayEngine.renderFrame(smallFrame)!
+                let thumb = WBDisplayEngine.renderThumbnail(smallFrame, maxSide: 96)!
+                precondition(thumb.width == full.width && thumb.height == full.height, "Thumbnail size mismatch at \(deg)°")
+                let fullBytes = full.dataProvider?.data as Data?
+                let thumbBytes = thumb.dataProvider?.data as Data?
+                precondition(fullBytes != nil && fullBytes == thumbBytes, "Direct thumbnail pixel mismatch at \(deg)°")
+            }
+
+            // Large 512x256 blot with dark top-left quadrant and bright elsewhere: check orientation after downsampling
+            let lw = 512, lh = 256
+            var bigPixels = [UInt16](repeating: 60_000, count: lw * lh)
+            for y in 0..<(lh / 2) {
+                for x in 0..<(lw / 2) {
+                    bigPixels[y * lw + x] = 5_000
+                }
+            }
+            let bigPage = DecodedRasterPage(width: lw, height: lh, pixels: bigPixels, bits: 16, label: "")
+            var bigFrame = WBFileLoader.makeFrame(
+                page: bigPage, displayName: "big.tif", sourceName: "big.tif",
+                sourceURL: nil, sourceHash: nil, container: nil, archive: nil, channelIndex: 0
+            )
+            bigFrame.lo = 0
+            bigFrame.hi = 65_535
+            let t0 = WBDisplayEngine.renderThumbnail(bigFrame, maxSide: 64)!
+            precondition(t0.width == 64 && t0.height == 32)
+            let t0Bytes = (t0.dataProvider?.data as Data?)!
+            precondition(t0Bytes[4 * 64 + 4] < 40 && t0Bytes[28 * 64 + 58] > 210, "0° downsampled thumbnail orientation wrong")
+
+            bigFrame.rotationDegrees = 90.0
+            let t90 = WBDisplayEngine.renderThumbnail(bigFrame, maxSide: 64)!
+            precondition(t90.width == 32 && t90.height == 64)
+            let t90Bytes = (t90.dataProvider?.data as Data?)!
+            // 90° CW moves original top-left quadrant to top-right quadrant!
+            precondition(t90Bytes[4 * 32 + 28] < 40 && t90Bytes[58 * 32 + 4] > 210, "90° CW downsampled thumbnail orientation wrong")
         }
     }
 

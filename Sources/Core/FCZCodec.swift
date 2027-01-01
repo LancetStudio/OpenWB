@@ -21,7 +21,7 @@ enum FCZCodec {
     private static func decodeXML(_ entry: ZipEntry?) throws -> InstrumentXML? {
         guard let entry else { return nil }
         guard entry.bytes.count < 4 * 1024 * 1024, let xml = String(data: entry.bytes, encoding: .utf8) else {
-            throw WBError.invalidData("FCZ 索引 XML 大小或编码异常。")
+            throw WBError.invalidData(L10n.tr("FCZ 索引 XML 大小或编码异常。"))
         }
         return try InstrumentXML(xml)
     }
@@ -41,7 +41,7 @@ enum FCZCodec {
         let paths = keys.map { xmlField(block, $0) }.filter { !$0.isEmpty }
         guard keys.allSatisfy({ fields(block, $0).count <= 1 }),
               let path = paths.first, Set(paths.map(normalized)).count == 1 else {
-            throw WBError.invalidData("FCZ 图像索引缺少文件名或有冲突的引用。")
+            throw WBError.invalidData(L10n.tr("FCZ 图像索引缺少文件名或有冲突的引用。"))
         }
         return path
     }
@@ -110,7 +110,7 @@ enum FCZCodec {
     private static func verifiedLegacyBlocks(
         archive: [ZipEntry], folder: String, aliases: [String: String], paths: [String]
     ) throws -> [String] {
-        let mismatch = WBError.verificationFailed("旧项目的 FCZ 曝光图与当前索引不一致。为避免泳道错配，已停止打开。请重新导入原始 FCZ 并核对标注。")
+        let mismatch = WBError.verificationFailed(L10n.tr("旧项目的 FCZ 曝光图与当前索引不一致。为避免泳道错配，已停止打开。请重新导入原始 FCZ 并核对标注。"))
         let analysis = archive.first { $0.name.lowercased() == "analysis.xml" }
         let run = archive.first { $0.name.lowercased() == "run.xml" }
         guard let first = analysis ?? run, normalized(String(first.path.dropLast(first.name.count))) == folder else {
@@ -164,10 +164,10 @@ enum FCZCodec {
             return normalized(String(entry.path.dropLast(entry.name.count)))
         })
         guard let first = folders.first else {
-            throw WBError.invalidData("未找到 FluorChem 的 analysis.xml 或 run.xml。")
+            throw WBError.invalidData(L10n.tr("未找到 FluorChem 的 analysis.xml 或 run.xml。"))
         }
         guard folders.contains("") || folders.count == 1 else {
-            throw WBError.invalidData("FCZ 中存在多套索引，无法确定曝光图。")
+            throw WBError.invalidData(L10n.tr("FCZ 中存在多套索引，无法确定曝光图。"))
         }
         let folder = folders.contains("") ? "" : first
         // The image references and every generation of derived.json share the same relative root.
@@ -182,7 +182,7 @@ enum FCZCodec {
         for entry in entries {
             let key = normalized(entry.path)
             guard lookup[key] == nil else {
-                throw WBError.invalidData("FCZ 中有同名记录，不能确定曝光图。")
+                throw WBError.invalidData(L10n.tr("FCZ 中有同名记录，不能确定曝光图。"))
             }
             lookup[key] = entry
         }
@@ -235,7 +235,7 @@ enum FCZCodec {
                   let rawLayers = obj["layers"] as? [[String: Any]],
                   let rawChannels = obj["channels"] as? [[String: Any]]
             else {
-                throw WBError.invalidData("无法识别 FCZ 中的派生数据。")
+                throw WBError.invalidData(L10n.tr("无法识别 FCZ 中的派生数据。"))
             }
             var hashes: [Int: String] = [:]
             for ch in rawChannels {
@@ -246,7 +246,7 @@ enum FCZCodec {
             var parsedLayers: [HistoryLayer] = []
             for item in rawLayers {
                 guard let idx = item["index"] as? Int, let path = item["path"] as? String else {
-                    throw WBError.invalidData("FCZ 派生层索引异常。")
+                    throw WBError.invalidData(L10n.tr("FCZ 派生层索引异常。"))
                 }
                 if let analysisPath = item["analysisPath"] as? String,
                    let originalPath = item["originalPath"] as? String {
@@ -257,10 +257,10 @@ enum FCZCodec {
                           !isProvenanceFolder(opKey),
                           lookup[opKey] != nil
                     else {
-                        throw WBError.invalidData("FCZ 派生映射校验失败。")
+                        throw WBError.invalidData(L10n.tr("FCZ 派生映射校验失败。"))
                     }
                     guard aliases[apKey] == nil || aliases[apKey].map(normalized) == opKey else {
-                        throw WBError.invalidData("FCZ 派生数据中存在冲突的曝光图映射。")
+                        throw WBError.invalidData(L10n.tr("FCZ 派生数据中存在冲突的曝光图映射。"))
                     }
                     aliases[apKey] = originalPath
                 }
@@ -272,7 +272,7 @@ enum FCZCodec {
                    let gamma = (view["gamma"] as? NSNumber)?.doubleValue,
                    let inv = view["inv"] as? Bool {
                     guard lo >= 0, lo < hi, hi <= 65_535, bg >= -100, bg <= 100, gamma >= 0.01, gamma <= 100 else {
-                        throw WBError.invalidData("FCZ 派生显示参数超出范围。")
+                        throw WBError.invalidData(L10n.tr("FCZ 派生显示参数超出范围。"))
                     }
                     let round = (view["round"] as? Bool) ?? true
                     viewCal = WBDisplayCalibration(lo: lo, hi: hi, gamma: gamma, inv: inv, bg: bg, round: round, rounding: nil)
@@ -289,7 +289,7 @@ enum FCZCodec {
             let key = normalized(name)
             guard !isProvenanceFolder(key), let file = lookup[key],
                   file.name.lowercased().hasSuffix(".png"), !isPreview(file.name) else {
-                throw WBError.invalidData("FCZ 引用的曝光图缺失或仅有预览图。")
+                throw WBError.invalidData(L10n.tr("FCZ 引用的曝光图缺失或仅有预览图。"))
             }
             if usedPaths.insert(key).inserted {
                 files.append((file, xml))
@@ -305,7 +305,7 @@ enum FCZCodec {
             try appendFile(referencedFile(acq), xml: acq)
         }
         guard !files.isEmpty else {
-            throw WBError.invalidData("FCZ 中未找到可确认的曝光数据。")
+            throw WBError.invalidData(L10n.tr("FCZ 中未找到可确认的曝光数据。"))
         }
         var legacyBlocks: [String]?
         if verifyLegacyChannels {
@@ -313,7 +313,7 @@ enum FCZCodec {
             if !folder.isEmpty, !historyEntries.isEmpty || archive.contains(where: {
                 normalized($0.path).range(of: #"^(?:open|magic) wb/derived(?: \(\d+\))?\.json$"#, options: .regularExpression) != nil
             }) {
-                throw WBError.verificationFailed("无法核实旧项目中 FCZ 派生图的来源，请重新导入原始 FCZ 并核对标注。")
+                throw WBError.verificationFailed(L10n.tr("无法核实旧项目中 FCZ 派生图的来源，请重新导入原始 FCZ 并核对标注。"))
             }
             legacyBlocks = try verifiedLegacyBlocks(archive: archive, folder: folder, aliases: aliases,
                                                      paths: files.map { folder + normalized($0.entry.path) })
@@ -329,10 +329,10 @@ enum FCZCodec {
             var page = try RasterCodec.decodePNG(file.bytes, rejectExifOrientation: verifyLegacyChannels)
             totalPixels += page.width * page.height
             guard totalPixels <= ExposureCodec.maxTotalPixels else {
-                throw WBError.limitExceeded("FCZ 总像素数过大。")
+                throw WBError.limitExceeded(L10n.tr("FCZ 总像素数过大。"))
             }
             if (expectedW > 0 && page.width != expectedW) || (expectedH > 0 && page.height != expectedH) {
-                throw WBError.invalidData("曝光图尺寸与 FCZ 索引不符。")
+                throw WBError.invalidData(L10n.tr("曝光图尺寸与 FCZ 索引不符。"))
             }
             page.label = file.name.replacingOccurrences(of: #"\.png$"#, with: "", options: [.regularExpression, .caseInsensitive])
             page.calibration = parseCalibration(bits: page.bits) { xmlField(xml, $0) }
@@ -354,18 +354,18 @@ enum FCZCodec {
                       let entry = lookup[normalized(layer.path)],
                       normalized(entry.path).range(of: #"^(?:open wb/owb|magic wb/mwb)-[\w-]+\.png$"#, options: .regularExpression) != nil
                 else {
-                    throw WBError.invalidData("FCZ 派生层路径校验失败。")
+                    throw WBError.invalidData(L10n.tr("FCZ 派生层路径校验失败。"))
                 }
                 let decoded = try RasterCodec.decodePNG(entry.bytes, rejectExifOrientation: verifyLegacyChannels)
                 guard decoded.width == pages[layer.index].width,
                       decoded.height == pages[layer.index].height,
                       decoded.bits == pages[layer.index].bits
                 else {
-                    throw WBError.invalidData("FCZ 派生图层尺寸或位深不符。")
+                    throw WBError.invalidData(L10n.tr("FCZ 派生图层尺寸或位深不符。"))
                 }
                 if let expectedSHA = rec.expectedHashes[layer.index] {
                     guard ZlibCodec.sha256Hex(decoded.pixels) == expectedSHA else {
-                        throw WBError.verificationFailed("FCZ 派生图层校验失败。")
+                        throw WBError.verificationFailed(L10n.tr("FCZ 派生图层校验失败。"))
                     }
                 }
                 pages[layer.index].pixels = decoded.pixels
@@ -444,10 +444,10 @@ enum FCZCodec {
               container.fileExtension == "fcz",
               container.channelCount == 1
         else {
-            throw WBError.unsupported("仅单通道 FluorChem FCZ 支持导出原格式显示副本，请改用 PNG 或 TIFF。")
+            throw WBError.unsupported(L10n.tr("仅单通道 FluorChem FCZ 支持导出原格式显示副本，请改用 PNG 或 TIFF。"))
         }
         guard ZlibCodec.sha256Hex(container.bytes) == container.sha256 else {
-            throw WBError.verificationFailed("FCZ 来源校验失败。")
+            throw WBError.verificationFailed(L10n.tr("FCZ 来源校验失败。"))
         }
         let originals = try read(bytes: container.bytes)
         guard originals.count == 1,
@@ -459,23 +459,23 @@ enum FCZCodec {
               !originalPath.lowercased().hasPrefix("open wb/"),
               !originalPath.lowercased().hasPrefix("magic wb/")
         else {
-            throw WBError.unsupported("FCZ 结构不符合单通道派生条件，请改用 PNG 或 TIFF 导出。")
+            throw WBError.unsupported(L10n.tr("FCZ 结构不符合单通道派生条件，请改用 PNG 或 TIFF 导出。"))
         }
 
         let files = try ZipArchive.unzip(container.bytes, mode: .fcz)
         guard let indexEntry = files.first(where: { $0.path == $0.name && normalized($0.path) == "analysis.xml" }) else {
-            throw WBError.unsupported("FCZ 缺少可验证的 analysis.xml，请改用 PNG 或 TIFF 导出。")
+            throw WBError.unsupported(L10n.tr("FCZ 缺少可验证的 analysis.xml，请改用 PNG 或 TIFF 导出。"))
         }
         let runEntry = files.first(where: { $0.path == $0.name && normalized($0.path) == "run.xml" })
         let infoEntry = files.first(where: { $0.path == $0.name && normalized($0.path) == "info.xml" })
-        guard let xml = try decodeXML(indexEntry) else { throw WBError.invalidData("FCZ 缺少分析索引。") }
+        guard let xml = try decodeXML(indexEntry) else { throw WBError.invalidData(L10n.tr("FCZ 缺少分析索引。")) }
         let acquired = try decodeXML(runEntry)?.elements("image") ?? []
         let blocks = try xml.elements("image")
         guard blocks.count == 1 else {
-            throw WBError.unsupported("多图 FCZ 不支持原格式回写，请改用 PNG 或 TIFF 导出。")
+            throw WBError.unsupported(L10n.tr("多图 FCZ 不支持原格式回写，请改用 PNG 或 TIFF 导出。"))
         }
         guard let key = presentationFileKey(in: blocks[0]) else {
-            throw WBError.unsupported("FCZ 分析参数结构不完整，请改用 PNG 或 TIFF 导出。")
+            throw WBError.unsupported(L10n.tr("FCZ 分析参数结构不完整，请改用 PNG 或 TIFF 导出。"))
         }
 
         var protectedNames: Set<String> = [normalized(originalPath)]
@@ -529,7 +529,7 @@ enum FCZCodec {
         ]
         for (k, v) in updates {
             guard let field = fields(blocks[0], k).first else {
-                throw WBError.verificationFailed("FCZ 分析图索引校验失败。")
+                throw WBError.verificationFailed(L10n.tr("FCZ 分析图索引校验失败。"))
             }
             field.stringValue = v
         }
@@ -538,7 +538,7 @@ enum FCZCodec {
         // instrument XML separately so it cannot pass with stale parameters behind that layer.
         let written = try InstrumentXML(String(decoding: analysisData, as: UTF8.self)).elements("image")
         guard written.count == 1, updates.allSatisfy({ xmlField(written[0], $0.0) == $0.1 }) else {
-            throw WBError.verificationFailed("FCZ 分析图索引校验失败。")
+            throw WBError.verificationFailed(L10n.tr("FCZ 分析图索引校验失败。"))
         }
         var presentation: [String: Data] = [indexEntry.path: analysisData]
         if let infoEntry, let meta = try decodeXML(infoEntry) {
@@ -630,7 +630,7 @@ enum FCZCodec {
               verified[0].calibration?.inv == viewCal.inv,
               verified[0].calibration?.bg == viewCal.bg
         else {
-            throw WBError.verificationFailed("FCZ 副本自检失败，未写入文件。")
+            throw WBError.verificationFailed(L10n.tr("FCZ 副本自检失败，未写入文件。"))
         }
         return out
     }
