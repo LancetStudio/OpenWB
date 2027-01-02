@@ -12,7 +12,7 @@ OpenWB 用于在 Mac 上离线查看与整理 Western Blot 原始曝光图，支
 
 **Mac App Store 版**通过 Apple 正式签名与 StoreKit 验证购买。确认领取试用后可使用全部功能 72 小时，到期不自动扣费；中国大陆定价为一次性买断 ¥38（其他地区以当地商店显示为准），无需订阅，已购用户可随时恢复购买。两种版本均在本机离线处理图像。
 
-The GitHub build is free, licensed under GPL-3.0-only, and compiled with no StoreKit dependency, Developer ID certificate, or notarization. The separate Mac App Store build (`com.siweili.product0003`) is distributed by Lancet Studio as sole copyright holder and uses a 72-hour free trial and a one-time lifetime purchase with no subscription.
+The GitHub build is free, licensed under Apache-2.0, and compiled with no StoreKit dependency, Developer ID certificate, or notarization. The separate Mac App Store build (`com.siweili.product0003`) is signed and distributed by Lancet Studio and uses a 72-hour free trial and a one-time lifetime purchase with no subscription.
 
 ## 主要功能
 
@@ -66,9 +66,9 @@ build/VerifyStore
 
 ## License & Trademarks / 开源协议与商标声明
 
-[GNU General Public License v3.0 (`GPL-3.0-only`)](LICENSE)
+[Apache License, Version 2.0 (`Apache-2.0`)](LICENSE) · [NOTICE](NOTICE)
 
-- **Trademarks & Brand Assets (GPLv3 § 7(e))**: `GPL-3.0-only` applies **only to the source code** and does **not** grant rights to use the **Lancet Studio** name/logo, **OpenWB** product name, official app icons, screenshots, or bundle identifiers; third-party builds or forks must rebrand — see [TRADEMARKS.md](TRADEMARKS.md).
-- **App Store Releases & Contributions**: Copyright © 2026–2027 Lancet Studio. The official Mac App Store release is distributed separately by Lancet Studio as sole copyright holder. External pull requests containing copyrightable code will not be merged into official Mac App Store commercial releases without a separate written CLA — see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Trademarks & Brand Assets (Apache-2.0 § 6)**: `Apache-2.0` applies **only to the source code** and does **not** grant rights to use the **Lancet Studio** name/logo, **OpenWB** product name, official app icons, screenshots, or bundle identifiers; third-party builds or forks must rebrand and retain required notices — see [TRADEMARKS.md](TRADEMARKS.md).
+- **App Store Releases & Contributions**: Copyright © 2026–2027 Lancet Studio. Pull requests are warmly welcomed under `Apache-2.0` (no CLA required); accepted contributions may be shipped in both the GitHub open-source edition and official Mac App Store releases — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-`GPL-3.0-only` **仅开源源代码**，不授权 **Lancet Studio** 名称与 Logo、**OpenWB** 产品名及官方图标（第三方编译或分叉须替换品牌标识，详见 [TRADEMARKS.md](TRADEMARKS.md)）；未另行签署书面 CLA 的外部代码 PR 不会合入 Mac App Store 官方商业版（详见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
+`Apache-2.0` **仅开源源代码**，不授权 **Lancet Studio** 名称与 Logo、**OpenWB** 产品名及官方图标（第三方编译或分叉须替换品牌标识并保留版权声明，详见 [TRADEMARKS.md](TRADEMARKS.md)）；欢迎直接提交 Pull Request 参与共建，无需签署书面 CLA，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。

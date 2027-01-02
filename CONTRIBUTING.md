@@ -1,35 +1,75 @@
-# Contributing / 贡献与双许可说明
+# Contributing to OpenWB / 参与贡献
 
 ## English
 
-Bug reports, feature suggestions, and issue discussions are always welcome.
+Bug reports, feature ideas, localizations, tests, and pull requests are **warmly welcome**!
 
-### Dual-Channel & Pull Request Policy
+### Zero-Friction Licensing (No CLA Required)
 
-- **Open-source edition**: Distributed on GitHub under **GNU GPLv3 (`GPL-3.0-only`)**.
-- **Official Mac App Store edition**: Distributed separately by **Lancet Studio** as sole copyright holder under App Store terms.
+- This repository is licensed under the **Apache License, Version 2.0 (`Apache-2.0`)** (see [LICENSE](LICENSE)).
+- Under **Section 5 of the Apache License 2.0**, any contribution you intentionally submit via Pull Request is automatically licensed under Apache-2.0 — **no separate written CLA is required**.
+- Accepted contributions may be shipped in both the **GitHub open-source edition** and the **official Mac App Store edition** distributed by Lancet Studio.
+- Please do not submit code under incompatible licenses, unlicensed third-party assets, or any signing configs/keys/private files.
+- Use of Lancet Studio names, logos, and official app icons is governed by [TRADEMARKS.md](TRADEMARKS.md).
 
-To preserve a clean chain of title for official App Store releases:
+### Great Ways to Contribute
 
-1. **No commercial re-licensing without a written CLA**: External pull requests containing copyrightable code will **not** be merged into official Mac App Store commercial releases unless the contributor executes a separate explicit written Contributor License Agreement (CLA) granting commercial re-licensing rights.
-2. Without a signed CLA, Lancet Studio may decline to merge external code pull requests into `main` / App Store release branches, or may resolve reported issues independently.
-3. Please do not submit third-party code under incompatible licenses, proprietary assets, or credentials/signing files.
-4. Use of Lancet Studio names, logos, and official app icons is governed by [TRADEMARKS.md](TRADEMARKS.md).
+- Native offline parsers for additional Western Blot imager formats (Bio-Rad, Tanon, Azure, LI-COR, etc.)
+- Non-destructive global display, lane/band annotation, and publication export improvements
+- Bilingual localization (`en` / `zh-Hans` or additional languages) and keyboard accessibility
+- Synthetic-fixture regression tests (`Tests/VerifyCore.swift`, `Tests/VerifyStore.swift`)
+
+### Quick Local Verification
+
+Default open-source builds run unsigned with zero StoreKit paywall or private signing setup required:
+
+```sh
+swiftc -swift-version 6 -parse-as-library -D VERIFY_APP_STATE \
+  -framework AppKit -framework CoreGraphics -framework ImageIO \
+  -framework UniformTypeIdentifiers -framework Security -framework StoreKit \
+  Sources/Core/*.swift Sources/AppState.swift Tests/VerifyCore.swift \
+  -o /tmp/VerifyCore && /tmp/VerifyCore
+```
+
+### Contributor Appreciation
+
+- **Credits**: Contributors with merged bug fixes, features, or translations are credited in release notes and project acknowledgments.
+- **Complimentary Mac App Store Promo Code**: After your meaningful bug fix or feature PR is merged, email `support@lancet.studio` with a link to your merged PR to receive a free Mac App Store promo code for the official edition as our thank-you.
 
 ---
 
 ## 简体中文
 
-欢迎提交 Bug 报告、功能建议与 Issue 讨论。
+**非常欢迎**你参与 OpenWB 的共建——无论是提交 Bug 报告、功能建议、多语言翻译、测试用例，还是直接提交 Pull Request！
 
-### 双通道分发与 Pull Request 说明
+### 零门槛开源协作（无需签署书面 CLA）
 
-- **GitHub 开源社区版**：按 **GNU GPLv3（`GPL-3.0-only`）** 发布。
-- **Mac App Store 官方发行版**：由唯一著作权人 **Lancet Studio** 按 App Store 条款另行独立发行。
+- 本仓库源代码基于 **Apache License 2.0（`Apache-2.0`）** 开源（详见 [LICENSE](LICENSE)）。
+- 依据 **Apache License 2.0 第 5 条（Submission of Contributions）**，你通过 Pull Request 主动提交的贡献默认按 Apache-2.0 协议授权，**无需另行签署任何书面 CLA 协议**。
+- 被合入的社区贡献将同时惠及 **GitHub 免费开源版** 与 Lancet Studio 官方签名发行的 **Mac App Store 官方版**。
+- 请勿提交与 Apache-2.0 不兼容的第三方代码、无授权素材或任何签名配置/私钥文件。
+- 工作室名称、产品名与官方图标边界见 [TRADEMARKS.md](TRADEMARKS.md)。
 
-为保证官方商业发行版的版权链清晰、权属无争议：
+### 非常欢迎的贡献方向
 
-1. **未签署书面授权协议不合入商业版**：包含受版权保护代码的外部 Pull Request，在贡献者另行签署明确授予商业再许可权的书面贡献者许可协议（CLA）前，**不会**合入官方 Mac App Store 商业发行版。
-2. 如未签署书面 CLA，Lancet Studio 可能不直接合并外部代码 PR 至主分支/商店发行分支，或由官方针对 Issue 独立实现修复。
-3. 请勿提交许可证不兼容的第三方代码、无授权素材或任何签名/密钥文件。
-4. 关于工作室名称、产品名与官方图标的使用边界，请参见 [TRADEMARKS.md](TRADEMARKS.md)。
+- 新增更多 Western Blot 成像仪原始格式解析（Bio-Rad、Tanon、Azure、LI-COR 等）
+- 纯全局无损显示、泳道/条带标注与科研出图工作流优化
+- 多语言本地化（`en` / `zh-Hans` 或新增语言）与键盘无障碍支持
+- 合成数据回归测试（`Tests/VerifyCore.swift`、`Tests/VerifyStore.swift`）
+
+### 本地快速验证
+
+默认 GitHub 开源渠道无需苹果开发者证书或 StoreKit 配置，拉取代码即可直接构建/测试：
+
+```sh
+swiftc -swift-version 6 -parse-as-library -D VERIFY_APP_STATE \
+  -framework AppKit -framework CoreGraphics -framework ImageIO \
+  -framework UniformTypeIdentifiers -framework Security -framework StoreKit \
+  Sources/Core/*.swift Sources/AppState.swift Tests/VerifyCore.swift \
+  -o /tmp/VerifyCore && /tmp/VerifyCore
+```
+
+### 贡献者致谢与回馈
+
+- **署名致谢**：合入有效修复、新功能或翻译的贡献者，将在版本更新说明与项目致谢中署名。
+- **免费赠送 Mac App Store 兑换码**：凡是合入有效 Bug 修复或功能 PR 的外部贡献者，欢迎发邮件至 `support@lancet.studio`（附上已合入的 PR 链接），我们将免费赠送对应官方 Mac App Store 版本的永久买断兑换码以表感谢。

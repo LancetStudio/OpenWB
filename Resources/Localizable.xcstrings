@@ -749,19 +749,19 @@
         }
       }
     },
-    "GitHub 开源免费版（GPLv3）": {
+    "GitHub 开源免费版（Apache 2.0）": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "GitHub Open-Source Edition (GPLv3)"
+            "value": "GitHub Open-Source Edition (Apache 2.0)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "GitHub 开源免费版（GPLv3）"
+            "value": "GitHub 开源免费版（Apache 2.0）"
           }
         }
       }
