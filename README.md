@@ -64,8 +64,11 @@ xcrun swiftc -swift-version 6 -O -D OPENWB_APPSTORE \
 build/VerifyStore
 ```
 
-## License
+## License & Trademarks / 开源协议与商标声明
 
 [GNU General Public License v3.0 (`GPL-3.0-only`)](LICENSE)
 
-Copyright © 2026 Lancet Studio. The official Mac App Store release is distributed separately by Lancet Studio as sole copyright holder. By submitting a pull request or contribution, you agree that Lancet Studio may include and distribute your contribution under both GPL-3.0-only and the official App Store release terms.
+- **Trademarks & Brand Assets (GPLv3 § 7(e))**: `GPL-3.0-only` applies **only to the source code** and does **not** grant rights to use the **Lancet Studio** name/logo, **OpenWB** product name, official app icons, screenshots, or bundle identifiers; third-party builds or forks must rebrand — see [TRADEMARKS.md](TRADEMARKS.md).
+- **App Store Releases & Contributions**: Copyright © 2026–2027 Lancet Studio. The official Mac App Store release is distributed separately by Lancet Studio as sole copyright holder. External pull requests containing copyrightable code will not be merged into official Mac App Store commercial releases without a separate written CLA — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+`GPL-3.0-only` **仅开源源代码**，不授权 **Lancet Studio** 名称与 Logo、**OpenWB** 产品名及官方图标（第三方编译或分叉须替换品牌标识，详见 [TRADEMARKS.md](TRADEMARKS.md)）；未另行签署书面 CLA 的外部代码 PR 不会合入 Mac App Store 官方商业版（详见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
